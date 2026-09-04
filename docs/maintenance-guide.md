@@ -128,6 +128,45 @@ git rev-list -n 1 --all -- hid-py/CMakeLists.txt
 
 第五步，按第 4 节的清单把绑定层与新的 C++ API 重新对齐，然后按第 5 节两阶段构建，最后跑第 7 节的验证清单。
 
+### 2.4 反向搬运：把 C++ 修复回灌 cpp-only
+
+上面讲的是「cpp-only → python-bindings」。反方向也会发生，而且容易被忽略：**在 `feature/python-bindings` 上顺手修掉的纯 C++ / 构建问题，会困在这条分支上。** 因为日常开发在 `feature/cpp-only`，不回灌的话下次在那条分支上又会踩同一个坑，而且同一份文件在两边各自演化，下次合并平白多出冲突。
+
+2026-09-05 就发生过：`.sln` 依赖、三个 `.vcxproj` 的 `<ProjectReference>`、一个死变量、还有一处**真 bug**（按键重放忽略 `is_down`，一次物理按键重放成两次）全都只在 python-bindings 上修好，cpp-only 依旧是坏的。
+
+#### 搬运方式：一律用 git，不要人工重打
+
+| 场景 | 正确做法 |
+|---|---|
+| 把若干文件整体搬过去 | `git checkout <源分支> -- <路径...>` ← **默认就用这个** |
+| 整个 commit 都该过去 | `git cherry-pick <commit>` |
+| commit 是混合内容，只有部分文件该过去 | **不要** cherry-pick。用 `git checkout <源分支> -- <只要的那几个路径>` |
+| 只要某文件里的一部分改动 | 先 `git checkout` 取来完整版本，**再删掉不要的部分**；不要从零重新编辑 |
+
+**为什么不能读 diff 再逐行手改**：手工重打随时会引入空白、换行、顺序上的细微差异。而**只要两分支 blob 不一致，git 就认为这份内容"两边各自独立改过"，下次合并必然冲突**——哪怕语义完全相同。用 `git checkout` 得到的是逐字节相同的 blob，合并时自动无冲突。
+
+搬完请核对 blob 哈希，除有意分叉外都应完全相同：
+
+```bash
+git rev-parse --short feature/cpp-only:hid-lib/hid_controller.sln feature/python-bindings:hid-lib/hid_controller.sln
+```
+
+#### 有意分叉要记录在案
+
+`docs/api-reference.md` 是当前唯一有意分叉的文件：python-bindings 版含一句指向 `hid-lib/src/bindings/raw_input_bindings.cpp` 的说明，而该文件在 cpp-only 上**不存在**，留着就是死链，所以 cpp-only 版删掉了那一句。
+
+代价是实测过的：两边 blob 分别为 `6604fc6` 与 `f098807`，`git merge feature/cpp-only` 在这个文件上**会真冲突**。下次合并遇到它属于预期行为，按「保留 python-bindings 版那一句」的原则解决即可。
+
+#### 建议在独立 worktree 里做
+
+搬运时不要在主工作区来回 `git checkout` 切分支——主工作区可能有未提交改动，也可能有别的会话在写文件。用：
+
+```bash
+git worktree add C:/Users/Admin/source/hid-port-wt feature/cpp-only
+```
+
+完事 `git worktree remove <路径>`。搬运后务必按第 5.2 节做一次**删空 `build/` 的干净并行构建**验证。
+
 ---
 
 ## 3. Python 绑定层是怎么工作的
