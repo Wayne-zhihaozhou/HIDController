@@ -44,6 +44,10 @@ Defined in [hid_controller.h](hid-lib/include/hid_controller.h).
 
 Defined in [hid_controller.h](hid-lib/include/hid_controller.h). Values are USB HID Keyboard Page Usage IDs.
 
+> **These are not Windows Virtual-Key codes.** `KeyCode` is for the send functions only; raw input
+> monitoring reports Virtual-Key codes instead. Mixing the two fails silently — see
+> [Key codes](#key-codes-raw-input-reports-virtual-key-not-hid-usage-id).
+
 **Standard keys:** `BACK`, `TAB`, `ENTER`, `SHIFT`, `CTRL`, `ALT`, `PAUSE`, `CAPS_LOCK`, `ESCAPE`, `SPACE`
 
 **Navigation:** `PRIOR` (Page Up), `NEXT` (Page Down), `END`, `HOME`, `LEFT`, `UP`, `RIGHT`, `DOWN`, `SNAPSHOT`, `INSERT`, `DEL`
@@ -149,6 +153,9 @@ typedef void (*keyboard_callback)(uintptr_t device_handle, uint16_t vkey, bool i
 typedef void (*mouse_wheel_callback)(uintptr_t device_handle, int32_t wheel_delta, int32_t horizontal);
 ```
 
+> **Important**: the `vkey` parameter of `keyboard_callback` is a Windows **Virtual-Key code**, *not* a
+> `KeyCode` value. See [Key codes](#key-codes-raw-input-reports-virtual-key-not-hid-usage-id) below.
+
 | Function | Return | Description |
 |----------|--------|-------------|
 | `start_input_tracking(mouse_move_callback, keyboard_callback, mouse_button_callback, mouse_wheel_callback)` | `bool` | Start raw input monitoring. **Not all callbacks tolerate `nullptr`** — see below. The return value is always `true` and carries no information. |
@@ -189,6 +196,36 @@ std::pair<long, long> get_mouse_delta(uintptr_t device_handle);
 // Returns a vector of currently pressed virtual-key codes.
 std::vector<uint16_t> get_pressed_keys();
 ```
+
+### Key codes: raw input reports Virtual-Key, not HID Usage ID
+
+The library uses **two disjoint key numbering systems** and never converts between them at the
+public API boundary. Comparing a value from one against a value from the other silently never
+matches.
+
+| Numbering system | Used by | `F8` is | Source |
+|------------------|---------|---------|--------|
+| Windows **Virtual-Key** code | `get_pressed_keys()` return values, `keyboard_callback`'s `vkey` parameter | `0x77` (`VK_F8`) | `raw->data.keyboard.VKey` is taken verbatim from `RAWKEYBOARD` in [input_tracker_impl.cpp](hid-lib/src/core/input_tracker_impl.cpp) with no conversion. |
+| **USB HID Keyboard Page Usage ID** | `KeyCode` enum, `get_key_code_map()`, and every send function (`key_down` / `key_up` / `key_press` / `key_combo` / `key_seq`) | `0x41` (`KeyCode::F8`) | `KeyCode` values *are* the report bytes sent to the driver — see the enum comment in [hid_controller.h](hid-lib/include/hid_controller.h). |
+
+| Consequence | Detail |
+|-------------|--------|
+| `KeyCode.F8 in get_pressed_keys()` is **always false** | `0x41 != 0x77`. This is a **silent** failure — no exception, no warning, the branch simply never fires. |
+| No conversion function is available to callers | The only Virtual-Key → `KeyCode` table in the repository is `static KeyCode vk_to_keycode(uint16_t vk)` in [ib_key_intercept.cpp](hid-lib/src/core/ib_key_intercept.cpp). It is `static`, so it is **not exported** from the DLL and not reachable from Python. No reverse `keycode_to_vk` exists at all. |
+| What to do in Python | Compare against **Virtual-Key literals** (e.g. `TRIGGER_VK = 0x77` for F8) when reading `get_pressed_keys()` or a `keyboard_callback` argument. Keep `KeyCode` strictly for the send functions. |
+
+*(Verified against the sources on 2026-09-05.)*
+
+### Python binding: GIL and callback exceptions
+
+Applies to the `raw_input` extension module only; direct C++ callers are unaffected. Implemented in
+[raw_input_bindings.cpp](hid-lib/src/bindings/raw_input_bindings.cpp) as of 2026-09-05.
+
+| Behaviour | Detail |
+|-----------|--------|
+| `stop_input_tracking()` releases the GIL before joining | The call is wrapped in `Py_BEGIN_ALLOW_THREADS` / `Py_END_ALLOW_THREADS`, because `stop_input_tracking()` joins the worker thread while that worker's callback may be blocked in `PyGILState_Ensure()`. Holding the GIL across the join deadlocks both threads. Other Python threads therefore keep running during the join. |
+| Callback exceptions do **not** propagate | An exception escaping your callback is reported through `PyErr_WriteUnraisable`, which prints `Exception ignored in: <your callback>` plus a traceback to `stderr` and then **clears** the exception. It never surfaces at the `start_input_tracking()` / `stop_input_tracking()` call site, and no return value indicates it. |
+| Wrap your own callbacks in `try` / `except` | A worker-thread callback has no Python frame to propagate to. Without your own handler, a typo in a callback degrades to a `stderr` warning that is easy to miss while the surrounding script appears to run fine. |
 
 ---
 
