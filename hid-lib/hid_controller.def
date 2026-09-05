@@ -28,3 +28,5 @@ EXPORTS
     begin_key_intercept              @26
     end_key_intercept                @27
     discard_queued_keys              @28
+    vk_to_key_code                   @29
+    key_code_to_vk                   @30

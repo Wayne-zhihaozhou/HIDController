@@ -41,6 +41,8 @@ def __getattr__(name):
         "discard_queued_keys",
         "get_key_code_map",
         "get_mouse_button_map",
+        "vk_to_key_code",
+        "key_code_to_vk",
     ):
         if _hid_send is None:
             import hid_controller.hid_send as _mod
@@ -88,6 +90,9 @@ __all__ = [
     # Enum mapping queries
     "get_key_code_map",
     "get_mouse_button_map",
+    # Key numbering conversion (Virtual-Key <-> USB HID Usage ID)
+    "vk_to_key_code",
+    "key_code_to_vk",
     # Mouse control
     "mouse_move_relative",
     "mouse_move_absolute",

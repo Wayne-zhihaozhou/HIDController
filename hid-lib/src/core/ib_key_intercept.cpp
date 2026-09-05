@@ -47,13 +47,21 @@ static bool was_recently_sent(KeyCode vk) {
 
 // ==================== VK -> KeyCode (USB HID usage ID) ====================
 
-static KeyCode vk_to_keycode(uint16_t vk) {
+DLLAPI KeyCode WINAPI vk_to_key_code(uint16_t vk) {
     if (vk >= 'A' && vk <= 'Z')
-        return static_cast<KeyCode>(vk - 'A' + 0x04);
-    if (vk >= '0' && vk <= '9')
-        return static_cast<KeyCode>(vk - '0' + 0x1E);
-    if (vk >= VK_F1 && vk <= VK_F24)
+        return static_cast<KeyCode>(vk - 'A' + static_cast<uint16_t>(KeyCode::A));
+    // Usage IDs run 1-9 then 0 (0x1E..0x27), so '0' cannot join the linear span:
+    // vk - '0' + 0x1E shifted the whole row by one and mapped '9' onto NUM0.
+    if (vk >= '1' && vk <= '9')
+        return static_cast<KeyCode>(vk - '1' + static_cast<uint16_t>(KeyCode::NUM1));
+    if (vk == '0')
+        return KeyCode::NUM0;
+    if (vk >= VK_F1 && vk <= VK_F12)
         return static_cast<KeyCode>(vk - VK_F1 + static_cast<uint16_t>(KeyCode::F1));
+    // F13-F24 usage IDs are not contiguous with F1-F12 (0x68 vs 0x3A), so a
+    // single VK_F1..VK_F24 span would land on SNAPSHOT/SCROLL_LOCK/PAUSE/...
+    if (vk >= VK_F13 && vk <= VK_F24)
+        return static_cast<KeyCode>(vk - VK_F13 + static_cast<uint16_t>(KeyCode::F13));
 
     switch (vk) {
     case VK_BACK:      return KeyCode::BACK;
@@ -119,6 +127,87 @@ static KeyCode vk_to_keycode(uint16_t vk) {
     return static_cast<KeyCode>(0);
 }
 
+// ==================== KeyCode (USB HID usage ID) -> VK ====================
+
+// SHIFT/CTRL/ALT share their values with LSHIFT/LCTRL/LALT, so those three
+// collisions resolve to the generic VK: input_tracker_impl.cpp hands the
+// callback raw->data.keyboard.VKey verbatim, and RAWKEYBOARD reports
+// VK_SHIFT/VK_CONTROL/VK_MENU there, never the side-specific code.
+DLLAPI uint16_t WINAPI key_code_to_vk(KeyCode code) {
+    uint16_t usage = static_cast<uint16_t>(code);
+
+    if (usage >= static_cast<uint16_t>(KeyCode::A) && usage <= static_cast<uint16_t>(KeyCode::Z))
+        return static_cast<uint16_t>('A' + (usage - static_cast<uint16_t>(KeyCode::A)));
+    if (usage >= static_cast<uint16_t>(KeyCode::NUM1) && usage <= static_cast<uint16_t>(KeyCode::NUM9))
+        return static_cast<uint16_t>('1' + (usage - static_cast<uint16_t>(KeyCode::NUM1)));
+    if (usage >= static_cast<uint16_t>(KeyCode::F1) && usage <= static_cast<uint16_t>(KeyCode::F12))
+        return static_cast<uint16_t>(VK_F1 + (usage - static_cast<uint16_t>(KeyCode::F1)));
+    if (usage >= static_cast<uint16_t>(KeyCode::F13) && usage <= static_cast<uint16_t>(KeyCode::F24))
+        return static_cast<uint16_t>(VK_F13 + (usage - static_cast<uint16_t>(KeyCode::F13)));
+
+    switch (code) {
+    case KeyCode::NUM0:       return '0';
+    case KeyCode::BACK:       return VK_BACK;
+    case KeyCode::TAB:        return VK_TAB;
+    case KeyCode::ENTER:      return VK_RETURN;
+    case KeyCode::SHIFT:      return VK_SHIFT;
+    case KeyCode::CTRL:       return VK_CONTROL;
+    case KeyCode::ALT:        return VK_MENU;
+    case KeyCode::PAUSE:      return VK_PAUSE;
+    case KeyCode::CAPS_LOCK:  return VK_CAPITAL;
+    case KeyCode::ESCAPE:     return VK_ESCAPE;
+    case KeyCode::SPACE:      return VK_SPACE;
+    case KeyCode::PRIOR:      return VK_PRIOR;
+    case KeyCode::NEXT:       return VK_NEXT;
+    case KeyCode::END:        return VK_END;
+    case KeyCode::HOME:       return VK_HOME;
+    case KeyCode::LEFT:       return VK_LEFT;
+    case KeyCode::UP:         return VK_UP;
+    case KeyCode::RIGHT:      return VK_RIGHT;
+    case KeyCode::DOWN:       return VK_DOWN;
+    case KeyCode::SNAPSHOT:   return VK_SNAPSHOT;
+    case KeyCode::INSERT:     return VK_INSERT;
+    case KeyCode::DEL:        return VK_DELETE;
+    case KeyCode::LWIN:       return VK_LWIN;
+    case KeyCode::RWIN:       return VK_RWIN;
+    case KeyCode::APPS:       return VK_APPS;
+    case KeyCode::NUMPAD0:    return VK_NUMPAD0;
+    case KeyCode::NUMPAD1:    return VK_NUMPAD1;
+    case KeyCode::NUMPAD2:    return VK_NUMPAD2;
+    case KeyCode::NUMPAD3:    return VK_NUMPAD3;
+    case KeyCode::NUMPAD4:    return VK_NUMPAD4;
+    case KeyCode::NUMPAD5:    return VK_NUMPAD5;
+    case KeyCode::NUMPAD6:    return VK_NUMPAD6;
+    case KeyCode::NUMPAD7:    return VK_NUMPAD7;
+    case KeyCode::NUMPAD8:    return VK_NUMPAD8;
+    case KeyCode::NUMPAD9:    return VK_NUMPAD9;
+    case KeyCode::MULTIPLY:   return VK_MULTIPLY;
+    case KeyCode::ADD:        return VK_ADD;
+    case KeyCode::SUBTRACT:   return VK_SUBTRACT;
+    case KeyCode::DECIMAL:    return VK_DECIMAL;
+    case KeyCode::DIVIDE:     return VK_DIVIDE;
+    case KeyCode::NUM_LOCK:   return VK_NUMLOCK;
+    case KeyCode::SCROLL_LOCK:return VK_SCROLL;
+    case KeyCode::RSHIFT:     return VK_RSHIFT;
+    case KeyCode::RCTRL:      return VK_RCONTROL;
+    case KeyCode::RALT:       return VK_RMENU;
+    case KeyCode::OEM_1:      return VK_OEM_1;
+    case KeyCode::OEM_PLUS:   return VK_OEM_PLUS;
+    case KeyCode::OEM_COMMA:  return VK_OEM_COMMA;
+    case KeyCode::OEM_MINUS:  return VK_OEM_MINUS;
+    case KeyCode::OEM_PERIOD: return VK_OEM_PERIOD;
+    case KeyCode::OEM_2:      return VK_OEM_2;
+    case KeyCode::OEM_3:      return VK_OEM_3;
+    case KeyCode::OEM_4:      return VK_OEM_4;
+    case KeyCode::OEM_5:      return VK_OEM_5;
+    case KeyCode::OEM_6:      return VK_OEM_6;
+    case KeyCode::OEM_7:      return VK_OEM_7;
+    case KeyCode::OEM_102:    return VK_OEM_102;
+    default:                  break;
+    }
+    return 0;
+}
+
 // ==================== Intercept ring buffer ====================
 // Lock-free single-producer (hook thread) / single-consumer (main thread)
 
@@ -156,7 +245,7 @@ static LRESULT CALLBACK ll_keyboard_proc(int code, WPARAM wParam, LPARAM lParam)
     if (vk == 0)
         return CallNextHookEx(nullptr, code, wParam, lParam);
 
-    KeyCode kc = vk_to_keycode(vk);
+    KeyCode kc = vk_to_key_code(vk);
 
     // 跳过自己的程序发送
     if (was_recently_sent(kc))

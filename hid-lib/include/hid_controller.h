@@ -216,6 +216,13 @@ DLLAPI void WINAPI stop_input_tracking();
 DLLAPI bool WINAPI is_tracking();
 DLLAPI bool WINAPI register_raw_input(HWND hwnd);
 DLLAPI bool WINAPI get_device_name(uintptr_t device_handle, wchar_t* name, uint32_t* name_length);
+
+// Bridge between the two key numbering systems: raw input reports Windows
+// Virtual-Key codes, while KeyCode / the send functions use USB HID Usage IDs.
+// Unmappable input yields 0 in either direction.
+DLLAPI KeyCode WINAPI vk_to_key_code(uint16_t vk);
+DLLAPI uint16_t WINAPI key_code_to_vk(KeyCode code);
+
 // Raw input query — uses C++ linkage for std::pair/std::vector return types
 DLLAPI_CPP std::pair<long, long> get_mouse_delta();
 DLLAPI_CPP std::pair<long, long> get_mouse_delta(uintptr_t device_handle);

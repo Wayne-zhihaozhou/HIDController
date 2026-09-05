@@ -317,6 +317,31 @@ static PyObject* hid_discard_queued_keys(PyObject* self, PyObject* args) {
     Py_RETURN_NONE;
 }
 
+// ==================== Key numbering conversion ====================
+
+static PyObject* hid_vk_to_key_code(PyObject* self, PyObject* args) {
+    int vk;
+    if (!PyArg_ParseTuple(args, "i", &vk))
+        return NULL;
+    if (vk < 0 || vk > 0xFFFF) {
+        PyErr_Format(PyExc_ValueError, "virtual-key code out of range (expected 0-65535): %d", vk);
+        return NULL;
+    }
+    return PyLong_FromLong((long)vk_to_key_code((uint16_t)vk));
+}
+
+static PyObject* hid_key_code_to_vk(PyObject* self, PyObject* args) {
+    PyObject* vk_obj;
+    if (!PyArg_ParseTuple(args, "O", &vk_obj))
+        return NULL;
+
+    KeyCode code;
+    if (!py_to_vk(vk_obj, code))
+        return NULL;
+
+    return PyLong_FromLong((long)key_code_to_vk(code));
+}
+
 // ==================== Enum value maps (single source of truth = C++ header) ====================
 
 static PyObject* hid_get_mouse_button_map(PyObject* self, PyObject* args) {
@@ -445,6 +470,11 @@ static PyMethodDef HidSendMethods[] = {
      "Return dict of MouseButton enum names to values."},
     {"get_key_code_map",       (PyCFunction)hid_get_key_code_map,       METH_NOARGS,
      "Return dict of KeyCode enum names to values."},
+    {"vk_to_key_code",         (PyCFunction)hid_vk_to_key_code,         METH_VARARGS,
+     "Convert a Windows Virtual-Key code to a KeyCode (USB HID Usage ID). Args: vk (int). Returns 0 when unmappable."},
+    {"key_code_to_vk",         (PyCFunction)hid_key_code_to_vk,         METH_VARARGS,
+     "Convert a KeyCode (USB HID Usage ID) to a Windows Virtual-Key code. Args: code (int, KeyCode or str). "
+     "SHIFT/CTRL/ALT yield the generic VK_SHIFT/VK_CONTROL/VK_MENU that raw input actually reports. Returns 0 when unmappable."},
     {NULL, NULL, 0, NULL}
 };
 

@@ -45,7 +45,8 @@ Defined in [hid_controller.h](hid-lib/include/hid_controller.h).
 Defined in [hid_controller.h](hid-lib/include/hid_controller.h). Values are USB HID Keyboard Page Usage IDs.
 
 > **These are not Windows Virtual-Key codes.** `KeyCode` is for the send functions only; raw input
-> monitoring reports Virtual-Key codes instead. Mixing the two fails silently — see
+> monitoring reports Virtual-Key codes instead. Comparing the two directly fails silently — convert
+> with `key_code_to_vk()` / `vk_to_key_code()` first, see
 > [Key codes](#key-codes-raw-input-reports-virtual-key-not-hid-usage-id).
 
 **Standard keys:** `BACK`, `TAB`, `ENTER`, `SHIFT`, `CTRL`, `ALT`, `PAUSE`, `CAPS_LOCK`, `ESCAPE`, `SPACE`
@@ -154,7 +155,8 @@ typedef void (*mouse_wheel_callback)(uintptr_t device_handle, int32_t wheel_delt
 ```
 
 > **Important**: the `vkey` parameter of `keyboard_callback` is a Windows **Virtual-Key code**, *not* a
-> `KeyCode` value. See [Key codes](#key-codes-raw-input-reports-virtual-key-not-hid-usage-id) below.
+> `KeyCode` value. Convert with `key_code_to_vk()` before comparing — see
+> [Key codes](#key-codes-raw-input-reports-virtual-key-not-hid-usage-id) below.
 
 | Function | Return | Description |
 |----------|--------|-------------|
@@ -211,8 +213,57 @@ matches.
 | Consequence | Detail |
 |-------------|--------|
 | `KeyCode.F8 in get_pressed_keys()` is **always false** | `0x41 != 0x77`. This is a **silent** failure — no exception, no warning, the branch simply never fires. |
-| No conversion function is available to callers | The only Virtual-Key → `KeyCode` table in the repository is `static KeyCode vk_to_keycode(uint16_t vk)` in [ib_key_intercept.cpp](hid-lib/src/core/ib_key_intercept.cpp). It is `static`, so it is **not exported** from the DLL and not reachable from Python. No reverse `keycode_to_vk` exists at all. |
-| What to do in Python | Compare against **Virtual-Key literals** (e.g. `TRIGGER_VK = 0x77` for F8) when reading `get_pressed_keys()` or a `keyboard_callback` argument. Keep `KeyCode` strictly for the send functions. |
+| Convert explicitly instead of comparing across systems | `vk_to_key_code()` / `key_code_to_vk()` are exported from the DLL (`.def` ordinals `@29` / `@30`) and reachable from Python. Both directions are implemented in [ib_key_intercept.cpp](hid-lib/src/core/ib_key_intercept.cpp). |
+| What to do in Python | Call `key_code_to_vk(KeyCode.F8)` and compare the result against `get_pressed_keys()` values or a `keyboard_callback` argument. Keep `KeyCode` itself strictly for the send functions. |
+
+*(Verified against the sources on 2026-09-05.)*
+
+### Key code conversion API
+
+Bridges the two numbering systems described above. Both functions return `0` for input they cannot map.
+
+| Function | Return | Description |
+|----------|--------|-------------|
+| `vk_to_key_code(uint16_t vk)` | `KeyCode` | Convert a Windows Virtual-Key code to the matching USB HID Usage ID. Returns `static_cast<KeyCode>(0)` when `vk` has no HID equivalent. |
+| `key_code_to_vk(KeyCode code)` | `uint16_t` | Convert a USB HID Usage ID to the matching Windows Virtual-Key code. Returns `0` when `code` has no VK equivalent. |
+
+```python
+import hid_controller as hid
+
+TRIGGER_VK = hid.key_code_to_vk(hid.KeyCode.F8)   # 0x77, no hand-written literal needed
+if TRIGGER_VK in hid.get_pressed_keys():
+    ...
+```
+
+#### The three ambiguous modifiers
+
+`key_code_to_vk` is not injective, because [hid_controller.h](hid-lib/include/hid_controller.h) defines three pairs of
+same-valued enumerators — `SHIFT == LSHIFT` (`0xE1`), `CTRL == LCTRL` (`0xE0`), `ALT == LALT` (`0xE2`). Each pair has
+two plausible Virtual-Key answers, and the function returns the **generic** one:
+
+| `KeyCode` argument | Returned VK | Rejected alternative | Why |
+|--------------------|-------------|----------------------|-----|
+| `SHIFT` / `LSHIFT` | `VK_SHIFT` (`0x10`) | `VK_LSHIFT` (`0xA0`) | Raw input never reports the side-specific code. |
+| `CTRL` / `LCTRL` | `VK_CONTROL` (`0x11`) | `VK_LCONTROL` (`0xA2`) | Same. |
+| `ALT` / `LALT` | `VK_MENU` (`0x12`) | `VK_LMENU` (`0xA4`) | Same. |
+
+[input_tracker_impl.cpp](hid-lib/src/core/input_tracker_impl.cpp) takes `raw->data.keyboard.VKey` verbatim, and
+`RAWKEYBOARD` puts the generic `VK_SHIFT` / `VK_CONTROL` / `VK_MENU` in that field — it does not resolve left/right
+there. Returning `VK_LSHIFT` would therefore produce a value that can never appear in `get_pressed_keys()` or a
+`keyboard_callback` argument: a comparison that silently never matches, which is exactly the class of bug this API
+exists to remove.
+
+`RSHIFT` / `RCTRL` / `RALT` are unambiguous and map to `VK_RSHIFT` / `VK_RCONTROL` / `VK_RMENU`. Consequently
+`vk_to_key_code(key_code_to_vk(KeyCode::LSHIFT))` yields `KeyCode::SHIFT`, not `LSHIFT` — the round trip is
+value-preserving (both are `0xE1`) but not name-preserving.
+
+#### Coverage
+
+| Item | Detail |
+|------|--------|
+| `KeyCode` values with a VK mapping | 119 of the 120 enumerators. |
+| The one exception | `KeyCode::CANCEL` (`0x9B`, HID "Keyboard Cancel") returns `0`. It is unreachable in the other direction too: `VK_CANCEL` (`0x03`, Control-Break) is not in the forward table, so the pair is symmetric — this enumerator simply has no counterpart in either table. |
+| Function keys | `F1`–`F24` all map. Note `KeyCode::F13`–`F24` (`0x68`–`0x73`) are **not** contiguous with `F1`–`F12` (`0x3A`–`0x45`); both directions handle the two blocks separately. |
 
 *(Verified against the sources on 2026-09-05.)*
 
@@ -276,13 +327,15 @@ Namespace `send`. These are internal components for sending reports via a Logite
 
 ## Error Handling
 
-Public DLL functions do **not** share a single return convention. Of the 28 exported declarations in [hid_controller.h](hid-lib/include/hid_controller.h):
+Public DLL functions do **not** share a single return convention. Of the 30 exported declarations in [hid_controller.h](hid-lib/include/hid_controller.h):
 
 | Return type | Count | Functions | Failure signal |
 |-------------|-------|-----------|----------------|
 | `bool` | 15 | All mouse movement/button and keyboard send functions, plus `start_input_tracking`, `is_tracking`, `register_raw_input`, `get_device_name` | `false`. Note `start_input_tracking` always returns `true` and `is_tracking` reports state, not failure. |
 | `void` | 9 | `set_mouse_move_coefficient`, `auto_calibrate`, `disable_mouse_acceleration`, `enable_mouse_acceleration`, `release_all_keys`, `begin_key_intercept`, `end_key_intercept`, `discard_queued_keys`, `stop_input_tracking` | None — these cannot report failure. |
 | `float` | 1 | `get_mouse_move_coefficient` | None — returns the current coefficient. |
+| `KeyCode` | 1 | `vk_to_key_code` | `static_cast<KeyCode>(0)` for an unmappable Virtual-Key code. |
+| `uint16_t` | 1 | `key_code_to_vk` | `0` for an unmappable `KeyCode`. |
 | STL by value (`DLLAPI_CPP`) | 3 | `get_mouse_delta()`, `get_mouse_delta(uintptr_t)`, `get_pressed_keys()` | None — an empty/zero result is indistinguishable from "no input since last poll". |
 
 `GetLastError()` is only meaningful where a `false` originated from a failing Win32 call (for example `register_raw_input`, which forwards the result of `RegisterRawInputDevices`). The library never calls `SetLastError()` itself, so do not rely on the thread error code after a failure in the send path.

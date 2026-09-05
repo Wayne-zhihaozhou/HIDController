@@ -243,7 +243,7 @@ CPython 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 加载扩展模块，因此导入时
 
 ### 3.6 `.def` 文件的角色
 
-`hid-lib/hid_controller.def` 用**序号钉住**导出，当前 28 个序号（`@1` 到 `@28`），与头文件里 28 个 `DLLAPI` 声明一一对应。
+`hid-lib/hid_controller.def` 用**序号钉住**导出，当前 30 个序号（`@1` 到 `@30`），与头文件里 30 个 `DLLAPI` 声明一一对应（2026-09-05 实测）。
 
 | 序号 | 符号形态 | 说明 |
 |---|---|---|
@@ -252,8 +252,9 @@ CPython 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 加载扩展模块，因此导入时
 | `@24` | `?get_mouse_delta@@YA?AU?$pair@JJ@std@@_K@Z` | C++ mangled，带 `device_handle` 重载 |
 | `@25` | `?get_pressed_keys@@YA?AV?$vector@GV?$allocator@G@std@@@std@@XZ` | C++ mangled |
 | `@26` – `@28` | 裸名字 | `begin_key_intercept` / `end_key_intercept` / `discard_queued_keys` |
+| `@29` – `@30` | 裸名字 | `vk_to_key_code` / `key_code_to_vk`，两套按键编号之间的转换 |
 
-即 3 个 mangled、25 个 `extern "C"`。改动 mangled 函数的签名会改变其修饰名，必须同步更新 `.def`，否则链接期报找不到符号。
+即 3 个 mangled、27 个 `extern "C"`。改动 mangled 函数的签名会改变其修饰名，必须同步更新 `.def`，否则链接期报找不到符号。
 
 ---
 
@@ -266,7 +267,7 @@ CPython 用 `LOAD_WITH_ALTERED_SEARCH_PATH` 加载扩展模块，因此导入时
 | 1 | `hid-lib/include/hid_controller.h` | 加声明。`extern "C"` 可返回的用 `DLLAPI`；返回 STL 类型的用 `DLLAPI_CPP` | 调用方看不到声明 |
 | 2 | `hid-lib/src/core/<模块>.cpp` | 写实现。就近放到职责对应的文件，见第 1 节分工表 | 链接期未定义符号 |
 | 3 | `hid-lib/hid_controller.vcxproj` | **仅当新建了 `.cpp` 文件时**，在 `<ItemGroup>` 里加一行 `<ClCompile Include="src\core\xxx.cpp" />` | 新文件根本不参与编译，症状是「代码明明写了却链接不到」 |
-| 4 | `hid-lib/hid_controller.def` | 加导出并分配**新的下一个序号**（当前最大 `@28`，下一个是 `@29`）。返回 STL 类型的必须填完整 mangled 名 | 符号不导出，`.lib` 里没有，扩展模块链接失败 |
+| 4 | `hid-lib/hid_controller.def` | 加导出并分配**新的下一个序号**（当前最大 `@30`，下一个是 `@31`）。返回 STL 类型的必须填完整 mangled 名 | 符号不导出，`.lib` 里没有，扩展模块链接失败 |
 | 5 | `hid-lib/src/bindings/*_bindings.cpp` | 写包装函数：`PyArg_ParseTuple` 解参 → 调用 C++ → 转成 `PyObject*`。鼠标/键盘类放 `hid_send_bindings.cpp`，追踪类放 `raw_input_bindings.cpp` | Python 无法调用 |
 | 6 | 同文件的 `PyMethodDef` 表 | 在 `HidSendMethods[]` 或 `RawInputMethods[]` 里加条目（含 `METH_VARARGS` / `METH_NOARGS` 和 docstring），必须加在结尾 `{NULL,...}` 哨兵**之前** | 包装函数存在但模块里查不到 |
 | 7 | `hid-py/hid_controller/__init__.py` | 在 `__getattr__` 对应的名字元组里加名字，**并且**加进 `__all__` | 函数在包层面不可见（3.5 节 `get_key_code_map` 就是这么漏掉的，已于 2026-09-04 补上） |
@@ -420,6 +421,27 @@ cd /c/Users/Admin/source/repos/HIDController/hid-py && "C:/Users/Admin/AppData/L
 | 编译器与标准 | 两侧都必须是同一套 MSVC + C++17（`.vcxproj` 为 `stdcpp17`，`CMakeLists.txt` 为 `CMAKE_CXX_STANDARD 17` + `/std:c++17`） |
 | 调用方限制 | 只能从链接了 `hid_controller.lib` 的扩展模块（或同样用 MSVC 链接导入库的 C++ 代码）调用。**绝不可**通过 ctypes、`GetProcAddress` 或其他语言 FFI 调用这三个函数 |
 
+### 6.6 `vk_to_key_code` 的两处线性公式曾映射错位（已修复，2026-09-05）
+
+把原先 `static` 的 `vk_to_keycode` 提升为公开 API `vk_to_key_code` 时，实测发现它有**两段**线性公式一直是错的，根因相同：都假设「一段连续 VK 对应一段连续 usage ID」，而 `KeyCode` 侧其实不连续。
+
+| 项 | F13–F24 | 数字键 0–9 |
+|---|---|---|
+| 错误写法 | `if (vk >= VK_F1 && vk <= VK_F24) return vk - VK_F1 + KeyCode::F1;` 一条公式跨完 24 个功能键 | `if (vk >= '0' && vk <= '9') return vk - '0' + 0x1E;` 一条公式跨完 10 个数字键 |
+| 为何错 | `F1`–`F12` 是 `0x3A`–`0x45`、`F13`–`F24` 是 `0x68`–`0x73`，**两段不相邻** | USB HID 键盘页数字键排列是 **1-9 然后 0**（`NUM1`=`0x1E` … `NUM9`=`0x26`、`NUM0`=`0x27`），`'0'` 排在末尾而非开头 |
+| 实际后果 | `VK_F13`→`0x46`=`SNAPSHOT`（Print Screen）、`VK_F14`→`SCROLL_LOCK`、`VK_F15`→`PAUSE`、`VK_F16`→`INSERT`……12 个键全部错位 | 整排偏移一格：`'0'`→`NUM1`、`'1'`→`NUM2`……`'9'`→`NUM0`，10 个键全部错位 |
+| 影响面 | 拦截期间按 F13–F24，`end_key_intercept()` 重放出 Print Screen / Scroll Lock 之类**别的键** | 拦截期间按数字键，重放出**相邻的另一个数字** |
+| 为何长期没暴露 | 该函数此前只被 `ll_keyboard_proc` 内部调用（未导出），且普通键盘没有 F13–F24 物理键 | 同样只被内部调用；且重放出的仍是「一个数字」，肉眼容易当成手误 |
+| 修复 | 拆成 `VK_F1..VK_F12` 与 `VK_F13..VK_F24` 两段各自线性映射 | `'1'`–`'9'` 线性映射，`'0'` 单独一条判断 |
+
+反向的 `key_code_to_vk` 自诞生起两处都是对的（数字键写成 `NUM1`–`NUM9` 线性 + `NUM0` 单列），所以「往返一致性」能同时抓出这两个 bug——见 7.2 的全枚举往返脚本。
+
+改这个文件里任何「一段连续 VK 映射到一段连续 usage ID」的公式前，先核对目标区间在 `hid_controller.h` 里**真的连续**：
+
+```bash
+python -c "import re;h=open('hid-lib/include/hid_controller.h',encoding='utf-8',errors='replace').read();b=h.split('enum class KeyCode',1)[1].split('};',1)[0];v={n:int(x,16) for n,x in re.findall(r'^\s*([A-Z][A-Z0-9_]*)\s*=\s*(0x[0-9A-Fa-f]+)',b,re.M)};print('F1..F12',hex(v['F1']),hex(v['F12']),'F13..F24',hex(v['F13']),hex(v['F24']),'NUM0',hex(v['NUM0']),'NUM1..NUM9',hex(v['NUM1']),hex(v['NUM9']))"
+```
+
 ---
 
 ## 7. 验证清单
@@ -431,7 +453,7 @@ cd /c/Users/Admin/source/repos/HIDController/hid-py && "C:/Users/Admin/AppData/L
 | 1 | `import hid_controller` | 不抛异常 | 通过 |
 | 2 | `len(hid_send.get_key_code_map())` | 120 | 120 |
 | 3 | `len(hid_send.get_mouse_button_map())` | 5 | 5 |
-| 4 | `__all__` 中每个名字都能 `getattr` 到 | 无不可达项（`__all__` 共 31 项） | 全部可达 |
+| 4 | `__all__` 中每个名字都能 `getattr` 到 | 无不可达项（`__all__` 共 33 项，2026-09-05 加入两个转换函数后由 31 增至 33） | 全部可达 |
 | 5 | `get_mouse_delta()` | 返回二元组不崩溃 | `(0, 0)` |
 | 6 | `get_pressed_keys()` | 返回 list 不崩溃 | `[]` |
 | 7 | `get_mouse_move_coefficient()` | 返回 float | `1.0` |
@@ -440,6 +462,12 @@ cd /c/Users/Admin/source/repos/HIDController/hid-py && "C:/Users/Admin/AppData/L
 | 10 | `key_down(object())` | 抛异常而非静默成功 | `TypeError` |
 | 11 | `start_input_tracking(None, cb, cb, cb)` | 抛异常（Python 侧不允许 `None`） | `TypeError` |
 | 12 | 别名 `start_tracking` / `stop_tracking` 可达 | 可达 | 通过 |
+| 13 | `key_code_to_vk(KeyCode.F8)` | `0x77`（`VK_F8`） | `0x77` |
+| 14 | `vk_to_key_code(0x77)` | `0x41`（`KeyCode.F8`） | `0x41` |
+| 15 | `key_code_to_vk(KeyCode.SHIFT)` | `0x10`（`VK_SHIFT` 通用码，非 `VK_LSHIFT`），理由见 7.3 | `0x10` |
+| 16 | `key_code_to_vk(0)` / `vk_to_key_code(0)` | 均返回 `0`（无法映射的对称约定） | 均为 `0` |
+| 17 | 全枚举往返 `vk_to_key_code(key_code_to_vk(k)) == k` | 无不一致项（`SHIFT`/`CTRL`/`ALT` 与左侧同值故保值不保名，见 7.3） | 无不一致项 |
+| 18 | `key_code_to_vk` 返回 `0` 的枚举成员 | 只有 `CANCEL`（`VK_CANCEL` 在前向表里同样缺失，对称） | 只有 `CANCEL` |
 
 ### 7.1 无法在无头环境验证的部分
 
@@ -467,3 +495,31 @@ cd /c/Users/Admin/source/repos/HIDController/hid-py && "C:/Users/Admin/AppData/L
 | `LALT` | `ALT` | `0xE2` |
 
 实测 `KeyCode.__members__["LSHIFT"].name` 返回 `"SHIFT"`。这也意味着**遍历 `KeyCode` 拿不到 `LSHIFT` / `LCTRL` / `LALT` 这三个名字**，需要它们时请走 `KeyCode.__members__` 或 `KeyCode["LSHIFT"]`。
+
+### 7.3 `key_code_to_vk` 为什么对修饰键返回通用 VK
+
+上一节那三组同值定义使反向映射**不是单射**：`SHIFT`/`LSHIFT` 都是 `0xE1`，函数只能选一个 VK 返回。选的是**通用码**：
+
+| `KeyCode` 入参 | 返回 | 未选的那个 | 依据 |
+|---|---|---|---|
+| `SHIFT` / `LSHIFT` | `VK_SHIFT` = `0x10` | `VK_LSHIFT` = `0xA0` | raw input 不给左右特定码 |
+| `CTRL` / `LCTRL` | `VK_CONTROL` = `0x11` | `VK_LCONTROL` = `0xA2` | 同上 |
+| `ALT` / `LALT` | `VK_MENU` = `0x12` | `VK_LMENU` = `0xA4` | 同上 |
+
+依据是实测的投递路径：`input_tracker_impl.cpp` 第 115 行 `uint16_t vkey = raw->data.keyboard.VKey;` **原样**取用，未做任何左右消歧（`RAWKEYBOARD` 的 `MakeCode` / `RI_KEY_E0` 标志在本项目里没被读取）。故 `VKey` 里出现的是通用 `VK_SHIFT`。
+
+这个取舍不是风格问题：本函数的首要用途就是「转成 VK 后与回调参数 / `get_pressed_keys()` 比较」，返回 `VK_LSHIFT` 会给出一个**永远不可能出现在回调里**的值——比较恒为假且无任何报错，正是本 API 要消灭的那类静默失效。反向的 `vk_to_key_code` 对 `VK_LSHIFT` 仍返回 `KeyCode::LSHIFT`（值 `0xE1`，与 `SHIFT` 同值），所以往返转换**保值但不保名**。
+
+`RSHIFT` / `RCTRL` / `RALT` 无歧义，正常映射到 `VK_RSHIFT` / `VK_RCONTROL` / `VK_RMENU`。无法映射的入参两个方向都返回 `0`。
+
+### 7.4 改动任一映射表后必跑的往返回归
+
+6.6 记的两个 bug（F13–F24、数字键 0–9）都是**前向表错、反向表对**，任何单向检查都发现不了；把两个方向串起来跑全枚举才暴露。改过 `ib_key_intercept.cpp` 里任一张表后必跑此脚本。
+
+因 PowerShell 5.1 会破坏多行 `python -c` 的引号（见项目 `CLAUDE.md`），须先落临时 `.py` 再执行，且**必须在 `hid-py/` 目录下运行**（包在那里，不是安装态）：
+
+```bash
+cd hid-py && printf '%s\n' 'import hid_controller as h' 'K = h.KeyCode' 'bad = [k.name for k in K if (v := h.key_code_to_vk(k)) and h.vk_to_key_code(v) != k]' 'print("roundtrip mismatches:", bad or "none")' 'print("no VK:", [k.name for k in K if h.key_code_to_vk(k) == 0] or "none")' > rt_tmp.py && python rt_tmp.py; rm -f rt_tmp.py
+```
+
+期望输出恒为 `roundtrip mismatches: none` 与 `no VK: ['CANCEL']`。注意判据里的 `and v` 不可省：`CANCEL` 两个方向都不映射，返回 `0` 是**约定而非 bug**，不排除掉它就会有一条永久假阳性。
