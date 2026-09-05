@@ -17,6 +17,8 @@ static RawInputState g_state = {};
 
 // ==================== C callback wrappers ====================
 
+// A worker-thread callback has no Python frame to propagate an exception to, so a
+// leftover exception would surface as SystemError in a later unrelated C API call.
 #define PYTHON_CB_INVOKE(cb_field, fmt, ...) \
     do { \
         if (!g_state.cb_field || g_state.cb_field == Py_None) return; \
@@ -24,9 +26,15 @@ static RawInputState g_state = {};
         PyObject* _args = Py_BuildValue(fmt, __VA_ARGS__); \
         if (_args) { \
             PyObject* _result = PyObject_CallObject(g_state.cb_field, _args); \
-            Py_XDECREF(_result); \
+            if (_result) { \
+                Py_DECREF(_result); \
+            } else { \
+                PyErr_WriteUnraisable(g_state.cb_field); \
+            } \
+            Py_DECREF(_args); \
+        } else { \
+            PyErr_WriteUnraisable(g_state.cb_field); \
         } \
-        Py_XDECREF(_args); \
         PyGILState_Release(_gstate); \
     } while(0)
 
@@ -91,8 +99,14 @@ static PyObject* raw_start_input_tracking(PyObject* self, PyObject* args) {
 }
 
 static PyObject* raw_stop_input_tracking(PyObject* self, PyObject* args) {
-    // Release Python callbacks after stopping
+    (void)args;
+    // The worker can only leave DispatchMessage after its callback returns from
+    // PyGILState_Ensure(), so holding the GIL across the join would deadlock.
+    Py_BEGIN_ALLOW_THREADS
     stop_input_tracking();
+    Py_END_ALLOW_THREADS
+
+    // Refcount work requires the GIL, so it stays outside the block above.
     Py_XSETREF(g_state.mouse_cb, nullptr);
     Py_XSETREF(g_state.key_cb, nullptr);
     Py_XSETREF(g_state.mouse_button_cb, nullptr);
@@ -128,8 +142,15 @@ static PyObject* raw_get_pressed_keys(PyObject* self, PyObject* args) {
     std::vector<uint16_t> keys = get_pressed_keys();
 
     PyObject* list = PyList_New((Py_ssize_t)keys.size());
+    if (!list)
+        return NULL;  // MemoryError already set by CPython
     for (size_t i = 0; i < keys.size(); i++) {
-        PyList_SET_ITEM(list, (Py_ssize_t)i, PyLong_FromUnsignedLong((unsigned long)keys[i]));
+        PyObject* item = PyLong_FromUnsignedLong((unsigned long)keys[i]);
+        if (!item) {
+            Py_DECREF(list);
+            return NULL;
+        }
+        PyList_SET_ITEM(list, (Py_ssize_t)i, item);  // steals reference to item
     }
     return list;
 }

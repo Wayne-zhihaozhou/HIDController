@@ -19,6 +19,13 @@ hid-py/hid_controller/*.dll
 hid-py/hid_controller/__pycache__/
 
 # ========================
+# Interactive manual tests
+# ========================
+# hid-py/tests/ 下的脚本会产生真实鼠标/键盘输入(如按住左键、劫持当前桌面),
+# 属个人调试工具而非可自动化的单元测试,不入库。
+hid-py/tests/
+
+# ========================
 # IDE cache
 # ========================
 .vs/
