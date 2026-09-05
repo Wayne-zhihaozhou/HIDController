@@ -54,11 +54,13 @@
 
 本项目使用两条长期分支，弄错会直接丢掉整个 Python 层。
 
-| 分支 | 当前 commit（实测） | 用途 |
+| 分支 | 当前 commit（2026-09-05 实测） | 用途 |
 |---|---|---|
-| `feature/cpp-only` | `19dd469` | 日常 C++ 开发。历史上**不含 Python 层** |
-| `feature/python-bindings` | `19dd469` | 集成分支：合入 cpp-only 后重新同步 Python 绑定 |
+| `feature/cpp-only` | `4e82c60` | 日常 C++ 开发。历史上**不含 Python 层** |
+| `feature/python-bindings` | `db0982b` | 集成分支：合入 cpp-only 后重新同步 Python 绑定 |
 | `master` | `e3d280f` | 提 PR 的基线分支 |
+
+两分支的 merge-base 是 `19dd469`，两侧各自已有独有提交（cpp-only 3 个、python-bindings 4 个）。**底层 C++ 实现（`hid-lib/include/`、`hid-lib/src/core/`、`.def`、`.sln`、`.vcxproj`）两分支 blob 逐字节一致**（2026-09-05 全量 `git ls-tree -r` 对比 + 逐文件 `git rev-parse` 核验）。
 
 ### 2.1 地雷的真实构造
 
@@ -69,9 +71,15 @@
 | `a44b3ae` "feat: remove Python bindings, switch to pure C++ project" | 2026-07-05 19:23 | `hid-py/CMakeLists.txt`、`hid-py/setup.py`、`hid-py/pyproject.toml`、`hid-py/hid_controller/__init__.py`，以及构建产物 `hid-py/hid_controller/hid_controller.dll`、`hid-py/temp/*.lib` / `*.exp`；同时改了 `.gitignore` |
 | `54595ab` "1" | 2026-07-06 00:41 | `hid-lib/src/bindings/hid_send_bindings.cpp`、`hid-lib/src/bindings/raw_input_bindings.cpp` |
 
-两个 commit 都已经是 `feature/cpp-only` 和 `feature/python-bindings` 的共同祖先。因此把 cpp-only 合进 python-bindings 时，这两次删除会被再次带入，Python 层整体消失。2026-09-04 就踩了这个坑。
+两个 commit 都已经是 `feature/cpp-only` 和 `feature/python-bindings` 的共同祖先。2026-09-04 曾因此丢掉整个 Python 层。
 
-### 2.2 关键陷阱：不能用 merge-base 恢复
+**但这个地雷现已失效**（2026-09-05 用 `git merge-tree --write-tree` 只读模拟实测）：两次删除都在 merge-base `19dd469` **之前**，且 `feature/cpp-only` 自 merge-base 起对那 6 个文件**零改动**，三方合并判为「对侧无变更」→ 合并后 6 个文件**全部保留**，双向皆然。现在合并真正的冲突点只有 `.gitignore` 与 `docs/api-reference.md` 两处内容冲突（两分支有意分叉）。合并前用下面这条只读预演冲突清单：
+
+```bash
+git merge-tree --write-tree --name-only feature/python-bindings feature/cpp-only
+```
+
+### 2.2 万一 Python 层真丢了：不能用 merge-base 恢复
 
 先看 merge-base 是什么：
 
@@ -79,7 +87,7 @@
 git merge-base feature/python-bindings feature/cpp-only
 ```
 
-当前两条分支指向**同一个 commit**，所以 merge-base 就是 `19dd469`（即 HEAD 本身）。而 `19dd469` 里这 6 个文件**一个都没有**——它在两次删除之后。
+merge-base 是 `19dd469`，而它里面这 6 个文件**一个都没有**——它在两次删除之后。
 
 | 恢复方式 | 结果 |
 |---|---|

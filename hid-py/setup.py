@@ -15,9 +15,15 @@ class CMakeExtension(Extension):
 
 
 class CMakeBuild(build_ext):
-    def build_extension(self, ext: CMakeExtension) -> None:
-        ext_fullpath = Path(self.get_ext_fullpath(ext.name))
-        extdir = ext_fullpath.parent.resolve()
+    def build_extensions(self) -> None:
+        # Both extension modules are targets of the SAME CMake project and land in
+        # the same package directory, so one configure + build run produces both.
+        # The default build_extensions() calls build_extension() once per extension,
+        # which would configure and compile the whole CMake project twice.
+        self.check_extensions_list(self.extensions)
+
+        ext = self.extensions[0]
+        extdir = Path(self.get_ext_fullpath(ext.name)).parent.resolve()
         extdir.mkdir(parents=True, exist_ok=True)
 
         cmake_path = shutil.which("cmake")
@@ -48,6 +54,24 @@ class CMakeBuild(build_ext):
             cwd=str(build_dir),
             check=True,
         )
+
+    def copy_extensions_to_source(self) -> None:
+        # CMake's POST_BUILD step drops hid_controller.dll beside the .pyd inside
+        # build_lib, but the base implementation copies only the .pyd files back to
+        # the source tree. CPython resolves the DLL sitting next to the .pyd
+        # (LOAD_WITH_ALTERED_SEARCH_PATH), so a stale copy left in the package would
+        # silently shadow the freshly built one — carry it across explicitly.
+        super().copy_extensions_to_source()
+
+        build_py = self.get_finalized_command("build_py")
+        package_dir = Path(build_py.get_package_dir("hid_controller"))
+        source_dll = Path(self.build_lib) / "hid_controller" / "hid_controller.dll"
+        if source_dll.is_file():
+            self.copy_file(
+                str(source_dll),
+                str(package_dir / source_dll.name),
+                level=self.verbose,
+            )
 
 
 setup(
