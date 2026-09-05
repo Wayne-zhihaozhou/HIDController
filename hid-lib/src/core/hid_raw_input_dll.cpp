@@ -10,13 +10,12 @@ bool WINAPI start_input_tracking(
     mouse_button_callback mbc,
     mouse_wheel_callback wbc)
 {
-    start_tracking_impl(
+    return start_tracking_impl(
         [mc](uintptr_t h, long dx, long dy) { mc(h, (int32_t)dx, (int32_t)dy); },
         kc,
         mbc,
         [wbc](uintptr_t h, int32_t wd, int32_t horizontal) { wbc(h, wd, horizontal); }
     );
-    return true;
 }
 
 void WINAPI stop_input_tracking()

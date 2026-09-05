@@ -2,7 +2,7 @@
 // Intercepts physical keyboard input during critical sections (e.g.
 // mouse_move_relative -> key_press -> mouse_move_relative sequence).
 // Keys are queued and replayed once the critical section ends.
-// Uses a lock-free ring buffer so the hook path is zero-lock, zero-alloc
+// Uses a lock-free bounded queue so the hook path is zero-lock, zero-alloc
 // (~1ms high-frequency trigger friendly).
 #include <windows.h>
 #include <thread>
@@ -43,6 +43,11 @@ static bool was_recently_sent(KeyCode vk) {
         }
     }
     return false;
+}
+
+static void reset_recent_sends() {
+    std::lock_guard<std::mutex> lock(g_recent_send_mutex);
+    g_recent_send_idx = 0;
 }
 
 // ==================== VK -> KeyCode (USB HID usage ID) ====================
@@ -208,8 +213,14 @@ DLLAPI uint16_t WINAPI key_code_to_vk(KeyCode code) {
     return 0;
 }
 
-// ==================== Intercept ring buffer ====================
-// Lock-free single-producer (hook thread) / single-consumer (main thread)
+// ==================== Intercept queue ====================
+// Lock-free single-producer (hook thread) / single-consumer (main thread).
+// Bounded, drop-newest: once full the hook stops recording rather than
+// wrapping, so slot i always holds the i-th intercepted event for the whole
+// intercept window and the drain in end_key_intercept can read 0..count-1.
+// Drop-newest (not overwrite-oldest) because a replay that silently lost the
+// *earliest* events can strand a key logically down: the KEYDOWN gets evicted
+// while its KEYUP survives and replays alone.
 
 static std::atomic<bool> g_intercept_enabled{false};
 
@@ -219,8 +230,11 @@ struct InterceptEntry {
     bool is_down;
 };
 static InterceptEntry g_intercept_queue[kInterceptQueueSize];
-static std::atomic<int> g_intercept_head{0};
 static std::atomic<int> g_intercept_count{0};
+
+static void reset_intercept_queue() noexcept {
+    g_intercept_count.store(0, std::memory_order_release);
+}
 
 // ==================== WH_KEYBOARD_LL hook ====================
 
@@ -251,11 +265,11 @@ static LRESULT CALLBACK ll_keyboard_proc(int code, WPARAM wParam, LPARAM lParam)
     if (was_recently_sent(kc))
         return CallNextHookEx(nullptr, code, wParam, lParam);
 
-    // 入队：lock-free ring buffer
-    if (g_intercept_count.load(std::memory_order_relaxed) < kInterceptQueueSize) {
-        int idx = g_intercept_head.fetch_add(1, std::memory_order_relaxed) % kInterceptQueueSize;
-        g_intercept_queue[idx] = {kc, (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)};
-        g_intercept_count.fetch_add(1, std::memory_order_release);
+    // 入队：满了就丢弃新的，已写入的槽位不会被覆盖
+    int slot = g_intercept_count.load(std::memory_order_relaxed);
+    if (slot < kInterceptQueueSize) {
+        g_intercept_queue[slot] = {kc, (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)};
+        g_intercept_count.store(slot + 1, std::memory_order_release);
     }
 
     return 1; // 拦截
@@ -272,13 +286,20 @@ static void hook_message_loop() {
     g_keyboard_hook = SetWindowsHookEx(WH_KEYBOARD_LL, ll_keyboard_proc,
                                        hmod_dll, 0);
 
-    g_hook_ready.store(true);
+    // Publish the failure before waking start_hook, so it observes the final
+    // g_hook_running value rather than the pre-install one. The store+notify
+    // holds the mutex: notifying outside it can slip into the window between
+    // start_hook's predicate check and its enqueue on the cv, hanging it.
+    if (!g_keyboard_hook)
+        g_hook_running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(g_hook_start_mutex);
+        g_hook_ready.store(true);
+    }
     g_hook_start_cv.notify_one();
 
-    if (!g_keyboard_hook) {
-        g_hook_running.store(false);
+    if (!g_keyboard_hook)
         return;
-    }
 
     MSG msg;
     while (g_hook_running.load() && GetMessage(&msg, nullptr, 0, 0)) {
@@ -295,8 +316,13 @@ static void hook_message_loop() {
 
 // ==================== Hook lifecycle ====================
 
-static void start_hook() {
-    if (g_hook_running.load()) return;
+static void stop_hook();
+
+static bool start_hook() {
+    if (g_hook_running.load()) return true;
+    // Reap the thread left behind by a previous failed install; assigning over
+    // a still-joinable std::thread calls std::terminate.
+    stop_hook();
     g_hook_ready.store(false);
     g_hook_running.store(true);
     g_hook_thread = std::thread(hook_message_loop);
@@ -304,56 +330,98 @@ static void start_hook() {
         std::unique_lock<std::mutex> lock(g_hook_start_mutex);
         g_hook_start_cv.wait(lock, [] { return g_hook_ready.load(); });
     }
+    if (!g_hook_running.load()) {
+        stop_hook();
+        return false;
+    }
+    return true;
 }
 
 static void stop_hook() {
-    if (!g_hook_running.load()) return;
+    if (!g_hook_thread.joinable()) return;
     g_hook_running.store(false);
-    if (g_keyboard_hook) {
+    if (g_hook_thread_id != 0) {
         PostThreadMessage(g_hook_thread_id, WM_QUIT, 0, 0);
     }
-    if (g_hook_thread.joinable()) {
-        g_hook_thread.join();
-    }
+    g_hook_thread.join();
     g_hook_thread_id = 0;
-
-    // Clear programmatic send tracking
-    {
-        std::lock_guard<std::mutex> lock(g_recent_send_mutex);
-        g_recent_send_idx = 0;
-    }
+    reset_recent_sends();
 }
+
+// Owns the installed hook for a scope. begin_key_intercept hands ownership on
+// to the matching end_key_intercept / discard_queued_keys via disarm(); every
+// other way out of those three functions — early return, or a throw out of
+// start_hook or the replay — runs stop_hook() here, so a WH_KEYBOARD_LL hook
+// that swallows every physical key can never outlive the call that installed it.
+class HookScope {
+public:
+    HookScope() noexcept = default;
+    ~HookScope() {
+        if (!is_armed_) return;
+        // A throwing destructor would terminate, and no exception may cross the
+        // DLL boundary anyway.
+        try {
+            stop_hook();
+        } catch (...) {
+        }
+    }
+    HookScope(const HookScope&) = delete;
+    HookScope& operator=(const HookScope&) = delete;
+
+    void unhook_now() {
+        stop_hook();
+        is_armed_ = false;
+    }
+    void disarm() noexcept { is_armed_ = false; }
+
+private:
+    bool is_armed_{true};
+};
 
 // ==================== Public API ====================
 
 DLLAPI void WINAPI begin_key_intercept() {
-    start_hook();
-    g_intercept_enabled.store(true, std::memory_order_release);
+    try {
+        HookScope hook;
+        if (!start_hook()) return;
+        g_intercept_enabled.store(true, std::memory_order_release);
+        hook.disarm();
+    } catch (...) {
+    }
 }
 
 DLLAPI void WINAPI end_key_intercept() {
     g_intercept_enabled.store(false, std::memory_order_release);
 
-    // 按入队顺序重放所有按键
-    int count = g_intercept_count.load(std::memory_order_acquire);
-    for (int i = 0; i < count; i++) {
-        InterceptEntry& ev = g_intercept_queue[i];
-        if (ev.is_down)
-            key_down(ev.code);
-        else
-            key_up(ev.code);
+    try {
+        HookScope hook;
+        // 卸钩子必须早于重放：重放走 key_down / key_up，钩子还装着时它们会被
+        // 自己的 LL 钩子看到；更要紧的是重放一旦抛异常，钩子就再也卸不掉，
+        // 用户会被永久锁在键盘外。
+        hook.unhook_now();
+
+        // 钩子线程已 join，生产者不复存在，0..count-1 这些槽位不会再变动。
+        // 先清计数再重放：重放中途抛异常时残留条目不会被下一次调用重放两遍。
+        const int count = g_intercept_count.load(std::memory_order_acquire);
+        reset_intercept_queue();
+
+        for (int i = 0; i < count; ++i) {
+            const InterceptEntry& ev = g_intercept_queue[i];
+            if (ev.is_down)
+                key_down(ev.code);
+            else
+                key_up(ev.code);
+        }
+    } catch (...) {
     }
-
-    // 重置队列
-    g_intercept_head.store(0, std::memory_order_relaxed);
-    g_intercept_count.store(0, std::memory_order_release);
-
-    stop_hook();
 }
 
 DLLAPI void WINAPI discard_queued_keys() {
     g_intercept_enabled.store(false, std::memory_order_release);
-    g_intercept_head.store(0, std::memory_order_relaxed);
-    g_intercept_count.store(0, std::memory_order_relaxed);
-    stop_hook();
+
+    try {
+        HookScope hook;
+        reset_intercept_queue();
+    } catch (...) {
+    }
 }

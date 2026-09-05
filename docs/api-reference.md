@@ -87,8 +87,8 @@ The movement and button functions below return `bool` — `true` on success, `fa
 | `set_mouse_move_coefficient(float coefficient)` | `void` | Set the mouse movement scaling coefficient. |
 | `get_mouse_move_coefficient()` | `float` | Get the current mouse movement coefficient. |
 | `auto_calibrate()` | `void` | Auto-calibrate the mouse movement coefficient. |
-| `disable_mouse_acceleration()` | `void` | Disable Windows mouse acceleration. |
-| `enable_mouse_acceleration()` | `void` | Re-enable Windows mouse acceleration. |
+| `disable_mouse_acceleration()` | `void` | Disable Windows mouse acceleration. Backs up the current settings first; if that read fails nothing is changed and the backup flag stays clear. |
+| `enable_mouse_acceleration()` | `void` | Restore the settings saved by `disable_mouse_acceleration()`. **Refuses and does nothing** if no successful backup was taken — it will not write the zero-initialised buffer over the user's real settings. |
 
 ---
 
@@ -107,7 +107,7 @@ The movement and button functions below return `bool` — `true` on success, `fa
 
 ## Key Interception / Queue & Replay API
 
-Temporarily blocks physical keyboard input during a critical section and replays queued keys after it ends. Uses a `WH_KEYBOARD_LL` low-level hook with a lock-free ring buffer — hook path is zero-lock, zero-alloc, suitable for ~1ms high-frequency triggering.
+Temporarily blocks physical keyboard input during a critical section and replays queued keys after it ends. Uses a `WH_KEYBOARD_LL` low-level hook with a lock-free bounded queue — hook path is zero-lock, zero-alloc, suitable for ~1ms high-frequency triggering.
 
 > **Important**: Only 3 API functions, no setup/teardown needed. Just wrap your critical section.
 
@@ -116,7 +116,7 @@ Temporarily blocks physical keyboard input during a critical section and replays
 | Function | Description |
 |----------|-------------|
 | `begin_key_intercept()` | Start intercepting physical keyboard input. All subsequent key presses are queued and **blocked** from reaching any application. Starts the low-level hook if not already running. |
-| `end_key_intercept()` | Stop intercepting. **Replays** all queued keys (down then up for each event) in FIFO order, then resets the queue and stops the hook. |
+| `end_key_intercept()` | Stop intercepting. Unhooks **first**, then **replays** all queued keys (down then up for each event) in FIFO order. The count is cleared before the replay begins, so a replay that throws cannot make the next call replay the same events twice. |
 | `discard_queued_keys()` | Stop intercepting and discard all queued keys without replaying them. Stops the hook. |
 
 ### Usage
@@ -135,9 +135,9 @@ During the `begin_key_intercept()` / `end_key_intercept()` window, all physical 
 
 ### Performance
 
-- **Hook path**: 1× `atomic<bool> load(relaxed)` + 1× `atomic<int> load(relaxed)` + 1× `fetch_add` + struct write + `fetch_add(release)`. No mutex, no allocation, no syscall.
-- **Ring buffer**: 512 entries pre-allocated, power-of-2 modulo.
-- **Thread safety**: Release/acquire pairing guarantees the main thread sees fully-written entries when reading the queue.
+- **Hook path**: 1× `atomic<bool> load(relaxed)` + 1× `atomic<int> load(relaxed)` + struct write + 1× `store(release)`. No mutex, no allocation, no syscall.
+- **Bounded queue**: 512 entries pre-allocated, linear (not wrapping). Once full the hook **drops the newest** events rather than overwriting the oldest, because evicting an early `KEYDOWN` while its `KEYUP` survives would replay the release alone and strand that key logically down.
+- **Thread safety**: Release/acquire pairing guarantees the main thread sees fully-written entries when reading the queue. Each of the three public functions is guarded by a `HookScope` RAII object, so any early return or exception still unhooks — a `WH_KEYBOARD_LL` hook that swallows every physical key can never outlive the call that installed it.
 
 ---
 
@@ -160,7 +160,7 @@ typedef void (*mouse_wheel_callback)(uintptr_t device_handle, int32_t wheel_delt
 
 | Function | Return | Description |
 |----------|--------|-------------|
-| `start_input_tracking(mouse_move_callback, keyboard_callback, mouse_button_callback, mouse_wheel_callback)` | `bool` | Start raw input monitoring. **Not all callbacks tolerate `nullptr`** — see below. The return value is always `true` and carries no information. |
+| `start_input_tracking(mouse_move_callback, keyboard_callback, mouse_button_callback, mouse_wheel_callback)` | `bool` | Start raw input monitoring. **Not all callbacks tolerate `nullptr`** — see below. Returns `true` once the worker thread has created its message window and registered for raw input; `false` if either step failed — see below. |
 | `stop_input_tracking()` | `void` | Stop raw input monitoring. Must be called to clean up the background thread. |
 | `is_tracking()` | `bool` | Returns `true` if monitoring is active. |
 | `register_raw_input(HWND hwnd)` | `bool` | Register a window to receive raw input messages. Required on some Windows versions. |
@@ -183,7 +183,7 @@ This affects **direct C++ callers only**. The Python binding in [raw_input_bindi
 
 ##### Return value
 
-`start_input_tracking` returns `true` unconditionally. `start_tracking_impl` returns `void` and propagates no failure, so there is **no success signal at all** — do not branch on the result. To confirm monitoring actually started, call `is_tracking()`.
+`start_input_tracking` reports real startup success. `start_tracking_impl` hands the worker thread a `std::promise<bool>` and blocks on the matching future, so the call does not return until the worker has created its `HWND_MESSAGE` window and called `register_raw_input` on it. `true` means both succeeded and the message loop is running; `false` means one of them failed, in which case the worker is joined and the stored callbacks are cleared before returning, leaving no thread behind. `is_tracking()` agrees with the return value, so branching on the result is now correct.
 
 ### Polling functions (C++ linkage)
 
@@ -331,7 +331,7 @@ Public DLL functions do **not** share a single return convention. Of the 30 expo
 
 | Return type | Count | Functions | Failure signal |
 |-------------|-------|-----------|----------------|
-| `bool` | 15 | All mouse movement/button and keyboard send functions, plus `start_input_tracking`, `is_tracking`, `register_raw_input`, `get_device_name` | `false`. Note `start_input_tracking` always returns `true` and `is_tracking` reports state, not failure. |
+| `bool` | 15 | All mouse movement/button and keyboard send functions, plus `start_input_tracking`, `is_tracking`, `register_raw_input`, `get_device_name` | `false`. Note `start_input_tracking` returns `false` only when the worker failed to create its window or register for raw input; `is_tracking` reports state, not failure. |
 | `void` | 9 | `set_mouse_move_coefficient`, `auto_calibrate`, `disable_mouse_acceleration`, `enable_mouse_acceleration`, `release_all_keys`, `begin_key_intercept`, `end_key_intercept`, `discard_queued_keys`, `stop_input_tracking` | None — these cannot report failure. |
 | `float` | 1 | `get_mouse_move_coefficient` | None — returns the current coefficient. |
 | `KeyCode` | 1 | `vk_to_key_code` | `static_cast<KeyCode>(0)` for an unmappable Virtual-Key code. |

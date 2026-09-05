@@ -3,22 +3,37 @@
 #include "input_tracker_internal.h"
 #include "../include/hid_controller.h"
 #include <unordered_map>
+#include <future>
 
 // ==================== Global state ====================
 static std::atomic<bool> running_{false};
 static std::thread worker_thread_;
-static HWND hwnd_ = nullptr;
+static std::atomic<DWORD> worker_thread_id_{0};
 
-static mouse_move_fn mouse_callback_;
-static keyboard_fn key_callback_;
-static mouse_button_fn mouse_button_callback_;
-static mouse_wheel_fn mouse_wheel_callback_;
+struct TrackerCallbacks {
+    mouse_move_fn mouse_move;
+    keyboard_fn key;
+    mouse_button_fn mouse_button;
+    mouse_wheel_fn mouse_wheel;
+};
+
+static std::mutex callback_mutex_;
+static TrackerCallbacks callbacks_;
 
 static std::mutex delta_mutex_;
 static std::unordered_map<uintptr_t, std::pair<long, long>> device_deltas_;
 
 static std::mutex key_mutex_;
 static std::set<uint16_t> pressed_keys_;
+
+static constexpr wchar_t kWindowClassName[] = L"HIDInputTrackerClass";
+
+// stop_tracking_impl can clear the callbacks while a dispatch is in flight, so the
+// window proc works off a copy that keeps every target alive for the whole call.
+static TrackerCallbacks snapshot_callbacks() {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    return callbacks_;
+}
 
 // ==================== Device Name Query ====================
 
@@ -58,6 +73,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 			std::vector<BYTE> buffer(size);
 			if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) == size) {
 				RAWINPUT* raw = reinterpret_cast<RAWINPUT*>(buffer.data());
+				TrackerCallbacks cbs = snapshot_callbacks();
 
 				if (raw->header.dwType == RIM_TYPEMOUSE) {
 					const RAWMOUSE& mouse = raw->data.mouse;
@@ -72,13 +88,13 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 						d.second += dy;
 					}
 
-					if (mouse_callback_ && (dx != 0 || dy != 0)) {
-						mouse_callback_(device_handle, dx, dy);
+					if (cbs.mouse_move && (dx != 0 || dy != 0)) {
+						cbs.mouse_move(device_handle, dx, dy);
 					}
 
 					#define CHECK_BTN(flag, num, pressed) \
 						if (mouse.usButtonFlags & flag) { \
-							if (mouse_button_callback_) mouse_button_callback_(device_handle, num, (pressed)); \
+							if (cbs.mouse_button) cbs.mouse_button(device_handle, num, (pressed)); \
 						}
 					CHECK_BTN(RI_MOUSE_LEFT_BUTTON_DOWN, 1, true)
 					CHECK_BTN(RI_MOUSE_LEFT_BUTTON_UP, 1, false)
@@ -99,15 +115,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 					// Vertical wheel
 					if (mouse.usButtonFlags & RI_MOUSE_WHEEL) {
-						if (mouse_wheel_callback_) {
-							mouse_wheel_callback_(device_handle, to_signed(mouse.usButtonData), 0);
+						if (cbs.mouse_wheel) {
+							cbs.mouse_wheel(device_handle, to_signed(mouse.usButtonData), 0);
 						}
 					}
 
 					// Horizontal wheel (Windows 8+)
 					if (mouse.usButtonFlags & RI_MOUSE_HWHEEL) {
-						if (mouse_wheel_callback_) {
-							mouse_wheel_callback_(device_handle, to_signed(mouse.usButtonData), 1);
+						if (cbs.mouse_wheel) {
+							cbs.mouse_wheel(device_handle, to_signed(mouse.usButtonData), 1);
 						}
 					}
 				}
@@ -122,8 +138,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 						else pressed_keys_.erase(vkey);
 					}
 
-					if (key_callback_) {
-						key_callback_(device_handle, vkey, is_down);
+					if (cbs.key) {
+						cbs.key(device_handle, vkey, is_down);
 					}
 
 				}
@@ -136,18 +152,24 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
 
 // ==================== Message Loop ====================
 
-static void message_loop() {
+static void message_loop(std::promise<bool> ready) {
+	worker_thread_id_.store(GetCurrentThreadId());
+
 	WNDCLASSW wc = {};
 	wc.lpfnWndProc = wnd_proc;
 	wc.hInstance = GetModuleHandle(nullptr);
-	wc.lpszClassName = L"HIDInputTrackerClass";
+	wc.lpszClassName = kWindowClassName;
 	RegisterClassW(&wc);
 
-	hwnd_ = CreateWindowExW(0, L"HIDInputTrackerClass", L"HIDInputTrackerWindow", 0,
-							0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+	HWND hwnd = CreateWindowExW(0, kWindowClassName, L"HIDInputTrackerWindow", 0,
+								0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
 
-	if (hwnd_) {
-		register_raw_input(hwnd_);
+	// CreateWindowExW already created this thread's message queue, so the thread id
+	// handed to the main thread below is safe to PostThreadMessage to.
+	bool ok = (hwnd != nullptr) && register_raw_input(hwnd);
+	ready.set_value(ok);
+
+	if (ok) {
 		MSG msg;
 		while (running_ && GetMessage(&msg, nullptr, 0, 0)) {
 			TranslateMessage(&msg);
@@ -155,33 +177,48 @@ static void message_loop() {
 		}
 	}
 
-	if (hwnd_) {
-		UnregisterClassW(L"HIDInputTrackerClass", GetModuleHandle(nullptr));
-	}
+	if (hwnd) DestroyWindow(hwnd);
+	UnregisterClassW(kWindowClassName, wc.hInstance);
+	worker_thread_id_.store(0);
 }
 
 // ==================== Public API ====================
 
-void start_tracking_impl(mouse_move_fn mc, keyboard_fn kc, mouse_button_fn mbc, mouse_wheel_fn mwc) {
-	if (running_) return;
-	mouse_callback_ = mc;
-	key_callback_ = kc;
-	mouse_button_callback_ = mbc;
-	mouse_wheel_callback_ = mwc;
+bool start_tracking_impl(mouse_move_fn mc, keyboard_fn kc, mouse_button_fn mbc, mouse_wheel_fn mwc) {
+	if (running_) return true;
+	{
+		std::lock_guard<std::mutex> lock(callback_mutex_);
+		callbacks_ = {std::move(mc), std::move(kc), std::move(mbc), std::move(mwc)};
+	}
 	running_ = true;
-	worker_thread_ = std::thread(message_loop);
+
+	std::promise<bool> ready;
+	std::future<bool> ready_future = ready.get_future();
+	worker_thread_ = std::thread(message_loop, std::move(ready));
+
+	if (ready_future.get()) return true;
+
+	running_ = false;
+	if (worker_thread_.joinable()) worker_thread_.join();
+	{
+		std::lock_guard<std::mutex> lock(callback_mutex_);
+		callbacks_ = {};
+	}
+	return false;
 }
 
 void stop_tracking_impl() {
 	running_ = false;
-	if (hwnd_) PostMessage(hwnd_, WM_CLOSE, 0, 0);
+	// WM_QUIT must be posted to the thread queue: the window proc has no WM_CLOSE
+	// handler, so a window message would never break GetMessage out of its wait.
+	DWORD tid = worker_thread_id_.load();
+	if (tid != 0) PostThreadMessage(tid, WM_QUIT, 0, 0);
 	if (worker_thread_.joinable()) worker_thread_.join();
 
-	hwnd_ = nullptr;
-	mouse_callback_ = nullptr;
-	key_callback_ = nullptr;
-	mouse_button_callback_ = nullptr;
-	mouse_wheel_callback_ = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(callback_mutex_);
+		callbacks_ = {};
+	}
 	{
 		std::lock_guard<std::mutex> lock(delta_mutex_);
 		device_deltas_.clear();

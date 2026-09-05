@@ -143,10 +143,20 @@ static PyObject* hid_move_mouse_relative(PyObject* self, PyObject* args) {
 }
 
 static PyObject* hid_move_mouse_absolute(PyObject* self, PyObject* args) {
-    uint32_t x, y;
-    if (!PyArg_ParseTuple(args, "II", &x, &y))
+    // "n" overflow-checks into Py_ssize_t; the "I" format would wrap -1 and 2**32
+    // into a valid-looking uint32_t without any error.
+    Py_ssize_t x, y;
+    if (!PyArg_ParseTuple(args, "nn", &x, &y))
         return NULL;
-    return PyBool_FromLong((long)mouse_move_absolute(x, y));
+    if (x < 0 || x > 0xFFFFFFFF) {
+        PyErr_Format(PyExc_ValueError, "x out of range (expected 0-4294967295): %zd", x);
+        return NULL;
+    }
+    if (y < 0 || y > 0xFFFFFFFF) {
+        PyErr_Format(PyExc_ValueError, "y out of range (expected 0-4294967295): %zd", y);
+        return NULL;
+    }
+    return PyBool_FromLong((long)mouse_move_absolute((uint32_t)x, (uint32_t)y));
 }
 
 static PyObject* hid_mouse_button_op(PyObject* self, PyObject* args, int op) {
@@ -302,18 +312,27 @@ static PyObject* hid_release_all_keys(PyObject* self, PyObject* args) {
 
 // ==================== Key interception ====================
 
+// All three block on the hook thread (begin waits for it to arm, end/discard
+// join it), so the GIL is released to keep other Python threads and Ctrl+C alive.
+
 static PyObject* hid_begin_key_intercept(PyObject* self, PyObject* args) {
+    Py_BEGIN_ALLOW_THREADS
     begin_key_intercept();
+    Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
 static PyObject* hid_end_key_intercept(PyObject* self, PyObject* args) {
+    Py_BEGIN_ALLOW_THREADS
     end_key_intercept();
+    Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
 static PyObject* hid_discard_queued_keys(PyObject* self, PyObject* args) {
+    Py_BEGIN_ALLOW_THREADS
     discard_queued_keys();
+    Py_END_ALLOW_THREADS
     Py_RETURN_NONE;
 }
 
@@ -344,20 +363,41 @@ static PyObject* hid_key_code_to_vk(PyObject* self, PyObject* args) {
 
 // ==================== Enum value maps (single source of truth = C++ header) ====================
 
+// PyDict_SetItemString only adds a reference, it does not take ownership, so the
+// freshly built PyLong has to be dropped here.
+static int dict_set_long(PyObject* d, const char* name, long value) {
+    PyObject* v = PyLong_FromLong(value);
+    if (!v) return -1;
+    int rc = PyDict_SetItemString(d, name, v);
+    Py_DECREF(v);
+    return rc;
+}
+
 static PyObject* hid_get_mouse_button_map(PyObject* self, PyObject* args) {
     PyObject* d = PyDict_New();
-    PyDict_SetItemString(d, "LEFT",   PyLong_FromLong((long)MouseButton::LEFT));
-    PyDict_SetItemString(d, "RIGHT",  PyLong_FromLong((long)MouseButton::RIGHT));
-    PyDict_SetItemString(d, "MIDDLE", PyLong_FromLong((long)MouseButton::MIDDLE));
-    PyDict_SetItemString(d, "X1",     PyLong_FromLong((long)MouseButton::X1));
-    PyDict_SetItemString(d, "X2",     PyLong_FromLong((long)MouseButton::X2));
+    if (!d) return NULL;
+    if (dict_set_long(d, "LEFT",   (long)MouseButton::LEFT)   < 0 ||
+        dict_set_long(d, "RIGHT",  (long)MouseButton::RIGHT)  < 0 ||
+        dict_set_long(d, "MIDDLE", (long)MouseButton::MIDDLE) < 0 ||
+        dict_set_long(d, "X1",     (long)MouseButton::X1)     < 0 ||
+        dict_set_long(d, "X2",     (long)MouseButton::X2)     < 0) {
+        Py_DECREF(d);
+        return NULL;
+    }
     return d;
 }
 
-#define KEY_CODE_ENTRY(name) PyDict_SetItemString(d, #name, PyLong_FromLong((long)KeyCode::name))
+#define KEY_CODE_ENTRY(name) \
+    do { \
+        if (dict_set_long(d, #name, (long)KeyCode::name) < 0) { \
+            Py_DECREF(d); \
+            return NULL; \
+        } \
+    } while (0)
 
 static PyObject* hid_get_key_code_map(PyObject* self, PyObject* args) {
     PyObject* d = PyDict_New();
+    if (!d) return NULL;
 
     KEY_CODE_ENTRY(CANCEL);    KEY_CODE_ENTRY(BACK);
     KEY_CODE_ENTRY(TAB);       KEY_CODE_ENTRY(ENTER);

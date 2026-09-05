@@ -2,9 +2,10 @@
 # One-shot build for the whole HIDController project (Release|x64 only).
 #
 # Stage 1  hid-lib     MSBuild hid_controller.sln  -> hid-lib\build\Release\{dll,lib}
+#                      then stage the header + API reference beside them
 # Stage 2  hid-py      python setup.py build_ext --inplace
 #                      -> hid-py\hid_controller\{hid_send,raw_input}.*.pyd + hid_controller.dll
-# Stage 3  verify      import both modules and call query-only functions
+# Stage 3  verify      import both modules, call query-only functions, run pytest
 #
 # Usage:
 #   .\build_all.ps1                 # all three stages
@@ -14,7 +15,12 @@
 #   .\build_all.ps1 -SkipLib -SkipPy   # verify an already-built tree only
 #
 # Notes:
-#   * Debug is never built. The solution keeps a Debug|x64 entry; do not use it.
+#   * Release|x64 is the only configuration that exists. Debug was removed from the
+#     solution and from every .vcxproj; -p:Configuration=Debug will not resolve.
+#   * This is the only build entry point. The former per-project scripts
+#     (build_hid_controller.ps1, build_test_mouse_wave.ps1, build_test_raw_input.ps1)
+#     each carried their own copy of the MSBuild probe below; the solution already
+#     builds every project, so they were deleted rather than kept in sync.
 #   * Stage order must not be reversed: hid-py\CMakeLists.txt FATAL_ERRORs when
 #     hid_controller.lib / .dll are missing from hid-lib\build\Release.
 #   * Stage 3 never runs the test executables and never calls begin_key_intercept.
@@ -33,8 +39,10 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LibDir   = Join-Path $RepoRoot 'hid-lib'
 $PyDir    = Join-Path $RepoRoot 'hid-py'
+$DocsDir  = Join-Path $RepoRoot 'docs'
 $LibOut   = Join-Path $LibDir 'build\Release'
 $PkgDir   = Join-Path $PyDir 'hid_controller'
+$TestsDir = Join-Path $PyDir 'tests'
 
 function Write-Stage {
     param([string]$Text)
@@ -51,6 +59,37 @@ function Stop-WithError {
     exit $Code
 }
 
+# The single MSBuild probe for the repository. Editions are probed rather than
+# hardcoded so the script works on machines with a different VS edition installed.
+function Find-MSBuild {
+    $vsRoot = Join-Path $env:ProgramFiles 'Microsoft Visual Studio\2022'
+    foreach ($edition in @('Community', 'Professional', 'Enterprise', 'BuildTools')) {
+        $candidate = Join-Path $vsRoot "$edition\MSBuild\Current\Bin\MSBuild.exe"
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+    }
+    return $null
+}
+
+# Run a native command, echo its output, and return only its exit code.
+#
+# Two Windows PowerShell 5.1 traps are handled here:
+#   * NativeCommandError -- 5.1 raises it when a native process writes to stderr while
+#     $ErrorActionPreference is 'Stop', so a Python traceback or a failing
+#     `raise SystemExit(...)` would abort with a wall of RemoteException noise instead
+#     of the intended Stop-WithError message. The preference is function-scoped here,
+#     which suppresses that for the call without weakening the rest of the script.
+#   * Output contaminating the return value -- a PowerShell function returns every
+#     uncaptured value, so a bare `& $Exe` would make `return $LASTEXITCODE` yield an
+#     array of stdout lines with the code appended, and `$code -ne 0` would then be
+#     truthy on a perfectly good build. Piping through Write-Host keeps the output on
+#     the console and out of the return value, leaving a clean Int32.
+function Invoke-Native {
+    param([string]$Exe, [string[]]$Arguments)
+    $ErrorActionPreference = 'Continue'
+    & $Exe @Arguments 2>&1 | ForEach-Object { Write-Host $_ }
+    return $LASTEXITCODE
+}
+
 # ---------------------------------------------------------------- preflight
 Write-Stage 'Stage 0 / preflight'
 
@@ -65,15 +104,10 @@ if (-not $SkipLib) {
         Stop-WithError "solution not found: $sln"
     }
 
-    # Probe Community / Professional / Enterprise, mirroring
-    # hid-lib\src\build_hid_controller.ps1. Do not hardcode a single edition.
-    $vsRoot = Join-Path $env:ProgramFiles 'Microsoft Visual Studio\2022'
-    foreach ($edition in @('Community', 'Professional', 'Enterprise')) {
-        $candidate = Join-Path $vsRoot "$edition\MSBuild\Current\Bin\MSBuild.exe"
-        if (Test-Path -LiteralPath $candidate) { $msbuild = $candidate; break }
-    }
+    $msbuild = Find-MSBuild
     if (-not $msbuild) {
-        Stop-WithError "MSBuild.exe not found under $vsRoot (probed Community / Professional / Enterprise). Is Visual Studio 2022 installed?"
+        $vsRoot = Join-Path $env:ProgramFiles 'Microsoft Visual Studio\2022'
+        Stop-WithError "MSBuild.exe not found under $vsRoot (probed Community / Professional / Enterprise / BuildTools). Is Visual Studio 2022 installed?"
     }
     Write-Host "MSBuild  : $msbuild"
 }
@@ -93,8 +127,7 @@ if (-not $SkipPy -or -not $SkipVerify) {
     if ($LASTEXITCODE -ne 0) {
         Stop-WithError "python failed to report its version (exit $LASTEXITCODE)"
     }
-    Write-Host "Python   : $python ($pyVersion)"
-}
+    Write-Host "Python   : $python ($pyVersion)"}
 
 if (-not $SkipPy) {
     # setup.py resolves cmake through shutil.which(), i.e. the one on PATH.
@@ -116,13 +149,15 @@ if ($SkipLib) {
 
     # -m is safe: all three test projects carry a <ProjectReference> to
     # hid_controller.vcxproj, so MSBuild derives the build order itself.
-    & $msbuild (Join-Path $LibDir 'hid_controller.sln') `
-        -p:Configuration=Release `
-        -p:Platform=x64 `
-        -m `
-        -v:minimal
-    if ($LASTEXITCODE -ne 0) {
-        Stop-WithError "MSBuild exited with code $LASTEXITCODE" $LASTEXITCODE
+    $code = Invoke-Native $msbuild @(
+        (Join-Path $LibDir 'hid_controller.sln'),
+        '-p:Configuration=Release',
+        '-p:Platform=x64',
+        '-m',
+        '-v:minimal'
+    )
+    if ($code -ne 0) {
+        Stop-WithError "MSBuild exited with code $code" $code
     }
 
     foreach ($artifact in @('hid_controller.dll', 'hid_controller.lib')) {
@@ -131,6 +166,30 @@ if ($SkipLib) {
             Stop-WithError "expected artifact missing after stage 1: $path"
         }
         Write-Host "  OK  $path" -ForegroundColor Green
+    }
+
+    # Stage the consumer-facing files next to the binaries so build\Release is a
+    # self-contained drop, then drop the linker litter. hid-py does NOT read these
+    # copies -- CMakeLists.txt includes hid-lib\include directly -- so a missing
+    # source file here is a packaging problem, not a build failure.
+    foreach ($item in @(
+        @{ Source = (Join-Path $LibDir 'include\hid_controller.h'); Label = 'Header' },
+        @{ Source = (Join-Path $DocsDir 'api-reference.md');        Label = 'Docs  ' }
+    )) {
+        if (Test-Path -LiteralPath $item.Source) {
+            Copy-Item -LiteralPath $item.Source -Destination $LibOut -Force
+            Write-Host "  $($item.Label) $LibOut\$(Split-Path -Leaf $item.Source)" -ForegroundColor Yellow
+        } else {
+            Write-Host "  WARN  not staged, source missing: $($item.Source)" -ForegroundColor Yellow
+        }
+    }
+
+    foreach ($name in @('hid_controller.exp', 'hid_controller.pdb')) {
+        $litter = Join-Path $LibOut $name
+        if (Test-Path -LiteralPath $litter) {
+            Remove-Item -LiteralPath $litter -Force
+            Write-Host "  Pruned $litter" -ForegroundColor DarkGray
+        }
     }
 }
 
@@ -151,9 +210,9 @@ if ($SkipPy) {
 
     Push-Location $PyDir
     try {
-        & $python setup.py build_ext --inplace
-        if ($LASTEXITCODE -ne 0) {
-            Stop-WithError "setup.py build_ext exited with code $LASTEXITCODE" $LASTEXITCODE
+        $code = Invoke-Native $python @('setup.py', 'build_ext', '--inplace')
+        if ($code -ne 0) {
+            Stop-WithError "setup.py build_ext exited with code $code" $code
         }
     } finally {
         Pop-Location
@@ -176,6 +235,7 @@ if ($SkipPy) {
 }
 
 # ------------------------------------------------------- stage 3: verify
+$pytestSkipped = $false
 if ($SkipVerify) {
     Write-Stage 'Stage 3 / verification -- SKIPPED'
 } else {
@@ -185,6 +245,10 @@ if ($SkipVerify) {
     # mouse and hijack the desktop) and never call begin_key_intercept (it installs
     # a WH_KEYBOARD_LL hook that swallows every physical key; missing the teardown
     # would lock the user out of their keyboard).
+    #
+    # This smoke check stays even though pytest runs below: importing the freshly
+    # built .pyd is what proves the sidecar DLL resolves and the export table is
+    # complete, which is exactly the failure a stale committed DLL used to cause.
     $verifyScript = @'
 import sys
 
@@ -231,12 +295,40 @@ print("  imported raw_input : %s" % hid_controller.raw_input.__file__)
         $verifyFile = Join-Path ([System.IO.Path]::GetTempPath()) "hidctl_verify_$PID.py"
         Set-Content -LiteralPath $verifyFile -Value $verifyScript -Encoding UTF8
         try {
-            & $python $verifyFile
-            if ($LASTEXITCODE -ne 0) {
-                Stop-WithError "verification exited with code $LASTEXITCODE" $LASTEXITCODE
+            $code = Invoke-Native $python @($verifyFile)
+            if ($code -ne 0) {
+                Stop-WithError "verification exited with code $code" $code
             }
         } finally {
             Remove-Item -LiteralPath $verifyFile -Force -ErrorAction SilentlyContinue
+        }
+
+        # The automated test suite lives in hid-py\tests. pytest is an optional dev
+        # dependency (pyproject.toml [dev]); when it is absent, say so loudly rather
+        # than reporting a green build that ran no tests.
+        #
+        # find_spec is used instead of `import pytest` because a failed import prints
+        # a traceback to stderr, which PowerShell 5.1 turns into a NativeCommandError
+        # under $ErrorActionPreference='Stop'. find_spec stays silent and just sets
+        # the exit code.
+        if (Test-Path -LiteralPath $TestsDir) {
+            $probe = Invoke-Native $python @(
+                '-c',
+                "import importlib.util as u, sys; sys.exit(0 if u.find_spec('pytest') else 1)"
+            )
+            if ($probe -eq 0) {
+                Write-Host ''
+                Write-Host 'Running pytest suite:' -ForegroundColor Cyan
+                $code = Invoke-Native $python @('-m', 'pytest', $TestsDir, '-q')
+                if ($code -ne 0) {
+                    Stop-WithError "pytest exited with code $code" $code
+                }
+            } else {
+                $pytestSkipped = $true
+                Write-Host ''
+                Write-Host "pytest not installed -- the suite in $TestsDir did NOT run." -ForegroundColor Yellow
+                Write-Host '  Install it with:  python -m pip install -e "hid-py[dev]"' -ForegroundColor Yellow
+            }
         }
     } finally {
         Pop-Location
@@ -255,10 +347,15 @@ Write-Host ''
 Write-Host ('=' * 68) -ForegroundColor Green
 Write-Host '  BUILD OK' -ForegroundColor Green
 Write-Host ('=' * 68) -ForegroundColor Green
+if ($pytestSkipped) {
+    Write-Host '  (pytest suite skipped -- pytest is not installed)' -ForegroundColor Yellow
+}
 Write-Host ''
 Write-Host 'Artifacts:'
 Write-Host "  $LibOut\hid_controller.dll"
 Write-Host "  $LibOut\hid_controller.lib"
+Write-Host "  $LibOut\hid_controller.h"
+Write-Host "  $LibOut\api-reference.md"
 Write-Host "  $PkgDir\hid_send.<abi>.pyd"
 Write-Host "  $PkgDir\raw_input.<abi>.pyd"
 Write-Host "  $PkgDir\hid_controller.dll"

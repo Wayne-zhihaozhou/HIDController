@@ -6,14 +6,17 @@
 static float mouse_move_coefficient_ = 1.0f;
 static int original_params_[3];
 static int original_speed_;
+static bool mouse_settings_backed_up_ = false;
 
 DLLAPI float WINAPI get_mouse_move_coefficient() {
 	return mouse_move_coefficient_;
 }
 
-static void backup_mouse_settings() {
-	SystemParametersInfo(SPI_GETMOUSE, 0, original_params_, 0);
-	SystemParametersInfo(SPI_GETMOUSESPEED, 0, &original_speed_, 0);
+static bool backup_mouse_settings() {
+	if (!SystemParametersInfo(SPI_GETMOUSE, 0, original_params_, 0)) return false;
+	if (!SystemParametersInfo(SPI_GETMOUSESPEED, 0, &original_speed_, 0)) return false;
+	mouse_settings_backed_up_ = true;
+	return true;
 }
 
 static bool send_mouse_input_bulk(const MOUSEINPUT* inputs, uint32_t count) {
@@ -44,30 +47,46 @@ static const MouseMapping* lookup(MouseButton button) {
 	return &kMappings[idx - 1];
 }
 
+// float→int32_t is UB when the value is out of range or NaN; x64 silently yields
+// INT32_MIN, which then drives a bogus split instead of the requested motion.
+static int32_t saturate_to_int32(float v) {
+    if (std::isnan(v)) return 0;
+    if (v >= 2147483648.0f) return INT32_MAX;  // 2^31 = first float above INT32_MAX
+    if (v <= -2147483648.0f) return INT32_MIN;
+    return static_cast<int32_t>(v);
+}
+
+static int32_t saturate_to_int32(int64_t v) {
+    if (v > INT32_MAX) return INT32_MAX;
+    if (v < INT32_MIN) return INT32_MIN;
+    return static_cast<int32_t>(v);
+}
+
 // 将大数值拆分为多个 HID 兼容的步进报告
 template<typename F>
 static bool step_reports(int32_t total_dx, int32_t total_dy, int32_t max_step, F&& fill) {
-    int32_t steps = (std::max)(
-        (std::abs(total_dx) + max_step - 1) / max_step,
-        (std::abs(total_dy) + max_step - 1) / max_step);
+    // Split on absolute values then apply sign: the remainder stays non-negative and
+    // sum(delta[i]) == total exactly. int64_t because |INT32_MIN| and the
+    // abs + max_step - 1 numerator both overflow int32_t.
+    const bool neg_dx = total_dx < 0;
+    const bool neg_dy = total_dy < 0;
+    const int64_t abs_dx = neg_dx ? -static_cast<int64_t>(total_dx) : total_dx;
+    const int64_t abs_dy = neg_dy ? -static_cast<int64_t>(total_dy) : total_dy;
+    const int64_t step = max_step;
+
+    int64_t steps = (std::max)(
+        (abs_dx + step - 1) / step,
+        (abs_dy + step - 1) / step);
     if (steps < 1) steps = 1;
 
-    // Pure integer arithmetic — no float precision issues.
-    // Works with absolute values then applies sign, so remainder is always non-negative.
-    // sum(delta[i]) == total_dx exactly.
-    bool neg_dx = total_dx < 0;
-    bool neg_dy = total_dy < 0;
-    int32_t abs_dx = neg_dx ? -total_dx : total_dx;
-    int32_t abs_dy = neg_dy ? -total_dy : total_dy;
-
-    int32_t base_dx = abs_dx / steps;
-    int32_t rem_dx = abs_dx % steps;
-    int32_t base_dy = abs_dy / steps;
-    int32_t rem_dy = abs_dy % steps;
+    const int64_t base_dx = abs_dx / steps;
+    const int64_t rem_dx = abs_dx % steps;
+    const int64_t base_dy = abs_dy / steps;
+    const int64_t rem_dy = abs_dy % steps;
 
     std::vector<MOUSEINPUT> reports;
-    reports.reserve(steps);
-    for (int32_t i = 0; i < steps; ++i) {
+    reports.reserve(static_cast<size_t>(steps));
+    for (int64_t i = 0; i < steps; ++i) {
         int32_t delta_x = static_cast<int32_t>(base_dx + (i < rem_dx ? 1 : 0));
         int32_t delta_y = static_cast<int32_t>(base_dy + (i < rem_dy ? 1 : 0));
         if (neg_dx) delta_x = -delta_x;
@@ -112,10 +131,11 @@ DLLAPI bool WINAPI mouse_click(MouseButton button) {
 DLLAPI bool WINAPI mouse_move_relative(int32_t dx, int32_t dy) {
 	float coeff = get_mouse_move_coefficient();
 	// round() to avoid truncation loss (e.g. 50*0.9804 = 49.02 → 49)
-	dx = static_cast<int32_t>(std::round(dx * coeff));
-	dy = static_cast<int32_t>(std::round(dy * coeff));
+	dx = saturate_to_int32(std::round(dx * coeff));
+	dy = saturate_to_int32(std::round(dy * coeff));
 
-	return step_reports(dx, dy, 128, [](MOUSEINPUT& mi, int32_t sx, int32_t sy) {
+	// 127 = int8_t upper bound; 128 would wrap to -128 in the HID report and reverse direction
+	return step_reports(dx, dy, 127, [](MOUSEINPUT& mi, int32_t sx, int32_t sy) {
 		mi.dx = sx; mi.dy = sy; mi.dwFlags = MOUSEEVENTF_MOVE;
 	});
 }
@@ -127,8 +147,9 @@ DLLAPI bool WINAPI mouse_move_absolute(uint32_t target_x, uint32_t target_y) {
 		return false;
 	}
 
-	int32_t dx = static_cast<int32_t>(target_x) - current_pos.x;
-	int32_t dy = static_cast<int32_t>(target_y) - current_pos.y;
+	// int64_t: uint32_t target minus a signed cursor coordinate overflows int32_t
+	int32_t dx = saturate_to_int32(static_cast<int64_t>(target_x) - current_pos.x);
+	int32_t dy = saturate_to_int32(static_cast<int64_t>(target_y) - current_pos.y);
 
 	return mouse_move_relative(dx, dy);
 }
@@ -189,8 +210,10 @@ DLLAPI void WINAPI auto_calibrate() {
 }
 
 DLLAPI void WINAPI disable_mouse_acceleration() {
-	// 保存原始设置
-	backup_mouse_settings();
+	if (!backup_mouse_settings()) {
+		printf("读取当前鼠标设置失败,未改动系统设置\n");
+		return;
+	}
 	// 禁用鼠标加速(系统设置)
 	int mouseParams[3] = { 0, 0, 0 };
 	SystemParametersInfo(SPI_SETMOUSE, 0, mouseParams, SPIF_SENDCHANGE);
@@ -200,6 +223,10 @@ DLLAPI void WINAPI disable_mouse_acceleration() {
 }
 
 DLLAPI void WINAPI enable_mouse_acceleration() {
+	if (!mouse_settings_backed_up_) {
+		printf("尚未备份鼠标设置,拒绝恢复(须先调用 disable_mouse_acceleration)\n");
+		return;
+	}
 	SystemParametersInfo(SPI_SETMOUSE, 0, original_params_, SPIF_SENDCHANGE);
 	SystemParametersInfo(SPI_SETMOUSESPEED, 0, &original_speed_, SPIF_SENDCHANGE);
 	printf("恢复鼠标设置成功\n");

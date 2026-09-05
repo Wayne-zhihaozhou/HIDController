@@ -6,7 +6,10 @@ namespace send {
 
 	// 构造函数：RAII初始化驱动
 	Logitech::Logitech() {
-		driver_.create();
+		// 单例只构造一次，此处即「首次」诊断出口
+		if (!driver_.create()) {
+			OutputDebugStringA("罗技驱动打开失败,所有 HID 发送将返回 false\n");
+		}
 	}
 
 	// 析构函数：RAII释放驱动

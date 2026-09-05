@@ -94,6 +94,7 @@ namespace send {
 	private:
 		template<typename Report>
 		bool report_ioctl(DWORD ioctl_code, const Report& report) const {
+			if (device_ == INVALID_HANDLE_VALUE) return false;
 			DWORD bytes_returned;
 			return DeviceIoControl(device_, ioctl_code,
 				const_cast<Report*>(&report), sizeof(Report),

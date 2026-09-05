@@ -15,3 +15,13 @@ dev = ["pytest", "mypy"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["hid_controller*"]
+
+[tool.setuptools.package-data]
+hid_controller = ["py.typed", "__init__.pyi"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true

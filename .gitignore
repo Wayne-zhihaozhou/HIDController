@@ -1,29 +1,46 @@
 # ========================
 # Build outputs
 # ========================
-# C/C++ library build artifacts
+# Compiled artifacts are ignored by extension, everywhere in the tree, not just
+# under the known build directories. A stale hid_controller.dll was once committed
+# beside the .pyd files; because CPython loads extensions with
+# LOAD_WITH_ALTERED_SEARCH_PATH, that adjacent copy won the search and silently
+# shadowed every freshly built DLL. Path-scoped rules missed it, so match the
+# extensions instead.
+*.dll
+*.pyd
+*.lib
+*.exp
+*.obj
+*.pdb
+*.ilk
+*.exe
+
+# Build directories
 hid-lib/build/
 hid-lib/*/build/
-hid-lib/*.obj
-hid-lib/*.ilk
-hid-lib/*.pdb
-
-# Python extension build artifacts — the .pyd and its sibling DLL are copied
-# into the package at build time and must never be committed.
 hid-py/build/
 hid-py/dist/
 hid-py/temp/
 hid-py/*.egg-info/
-hid-py/hid_controller/*.pyd
-hid-py/hid_controller/*.dll
-hid-py/hid_controller/__pycache__/
+
+# MSBuild intermediate trees and logs. hid-lib/hid_controller/x64/Release64/ was
+# tracked despite Release64 not being a configuration any project defines; these
+# rules stop the leftovers of an abandoned layout from coming back.
+x64/
+*.tlog
+*.log
+*.FileListAbsolute.txt
+*.lastbuildstate
+*.vcxproj.user
 
 # ========================
-# Interactive manual tests
+# Python caches
 # ========================
-# hid-py/tests/ 下的脚本会产生真实鼠标/键盘输入(如按住左键、劫持当前桌面),
-# 属个人调试工具而非可自动化的单元测试,不入库。
-hid-py/tests/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
 
 # ========================
 # IDE cache
